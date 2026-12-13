@@ -4,7 +4,7 @@ Date: Sun, 13 Dec 2026 20:43:40 +0800
 Subject: [PATCH] extended-range: lower single-sample two-plane and BGR10_XR
  shader blends over in-place inputs
 
-Single-sample own_inputs render passes on unordered GPUs (such as Adreno 750 without VK_EXT_rasterization_order_attachment_access) already split multi-triangle framebuffer-fetch draws with per-triangle BY_REGION barriers. Allow plan_shader_blend and graphics pipeline linking to lower single-sample RGB10A8_2P_XR10 and BGR10_XR shader-emulated blends over Set 3 input attachments on unordered profiles (recording PrecisionNote::UnorderedFetchWithinDraw) so Core Animation fixed_frag_lph_cph and WebKit GPU compositing no longer fail with FormatCause::TwoPlaneBlend.
+Single-sample own_inputs render passes on unordered GPUs (such as Adreno 750 without VK_EXT_rasterization_order_attachment_access) already split multi-triangle framebuffer-fetch draws with per-triangle BY_REGION barriers. Allow plan_shader_blend and graphics pipeline linking to lower single-sample RGB10A8_2P_XR10 and BGR10_XR shader-emulated blends over Set 3 input attachments on unordered profiles (recording PrecisionNote::UnorderedFetchWithinDraw) so Core Animation fixed_frag_lph_cph and WebKit GPU compositing no longer fail with FormatCause::TwoPlaneBlend. Two-plane multiply on an unordered device keeps lowering's fixed-function window blend (fixed_plane_multiply) even where the function fetches the target itself, so link keeps the Vulkan blend its output is written for.
 
 SEMANTICS_VERSION 2435 -> 2436.
 
@@ -12,10 +12,10 @@ Upstream-Status: Pending
 Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
 ---
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- .../lower/stage_io/extended_unorm_color.rs    |  25 +++--
- .../src/pipeline/link/graphics.rs             |  10 +-
- .../tests/engine_extended_range/targets.rs    | 104 +++++++++++++++---
- 4 files changed, 114 insertions(+), 27 deletions(-)
+ .../lower/stage_io/extended_unorm_color.rs    |  25 ++-
+ .../src/pipeline/link/graphics.rs             |  17 +-
+ .../tests/engine_extended_range/targets.rs    | 171 ++++++++++++++++--
+ 4 files changed, 188 insertions(+), 27 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
 index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
@@ -81,10 +81,10 @@ index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..732fda4e0eec76c2bcf547edc50576e5
      cx.precision.insert(PrecisionNote::ExtendedRangeBlend);
      cx.families.stage_io.extended_unorm_shader_blends.insert(
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 5df1940ceb3acff4770e5b7db92f45591c67d905..fd3798a3f5563d1871ee0e8c976d6cc9e40c5a29 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..d3a5eb542d2a331eb1df4de62528d9cef0c1142c 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -420,12 +420,16 @@ pub fn graphics_state(
+@@ -420,12 +420,23 @@ pub fn graphics_state(
                              && color_writes::extended_unorm_blended(a)
                              && fs.is_some_and(|f| {
                                  let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
@@ -93,19 +93,26 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..fd3798a3f5563d1871ee0e8c976d6cc9
 +                                let ordered = p.fields().enabled.features.contains(
 +                                    &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
 +                                );
++                                // Lowering keeps an unordered device's two-plane multiply
++                                // fixed-function (its output the mask's complement and XR
++                                // black) even where the function fetches the target itself.
                                  if !crate::pipeline::extended_blend::shader_blend_supported(
                                      a.pixel_format,
                                      &b,
 -                                ) || !p.fields().enabled.features.contains(
 -                                    &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
 -                                ) {
++                                ) || crate::pipeline::extended_blend::fixed_plane_multiply(
++                                    a.pixel_format,
++                                    &b,
++                                    p,
 +                                ) || (!ordered && multisampled)
 +                                {
                                      return false;
                                  }
                                  let has_input = |slot: u32| {
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..9be0708024b94b37bd01de63f05bb9d5ff38eea8 100644
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..ce27161002a14186a3b69052bf8c4d5f89f323d8 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -1116,9 +1116,10 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
@@ -266,3 +273,74 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..9be0708024b94b37bd01de63f05bb9d5
      }
  }
  
+@@ -1293,3 +1367,70 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+         check_words_valid(&words, &f.requirements, p).unwrap();
+     }
+ }
++
++/// On an unordered device (`moltenvk-m3`), a function that fetches its `RGB10A8_2P_XR10` target
++/// itself (`exf_fetch_blend` reads `float4 [[color(0)]]`) under two-plane multiply
++/// (`DestinationColor` and `Zero`, added) keeps lowering's fixed-function window blend
++/// (`pipeline::extended_blend::fixed_plane_multiply`): its own in-place read of the target does not
++/// make link drop the Vulkan blend its output, the mask's complement and XR black, is written for.
++#[test]
++fn unordered_two_plane_multiply_keeps_its_fixed_blend_under_a_fetch() {
++    use crate::device::requirements::VkFeature;
++    use crate::metal::BlendFactor as F;
++    use crate::pipeline::artifact::PrecisionNote;
++    use vk::BlendFactor as V;
++    let Some(bc) = fixture() else {
++        return;
++    };
++    let fetch = match llvm_assemble(&engine_dir().join("exf_fetch_blend.ll")) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected exf_fetch_blend.ll: {why}"),
++    };
++    let unordered = venue("moltenvk-m3");
++    assert!(!unordered
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    let v = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
++    let mut r = pipeline_of(PixelFormat::RGB10A82PXR10, ColorWriteMask::ALL, true);
++    let c = r.color_attachments[0].as_mut().unwrap();
++    c.source_rgb_blend_factor = F::DestinationColor;
++    c.destination_rgb_blend_factor = F::Zero;
++    c.source_alpha_blend_factor = F::DestinationColor;
++    c.destination_alpha_blend_factor = F::Zero;
++    let mut inputs = fragment_inputs(&r, &unordered);
++    inputs.input_attachments =
++        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, &unordered);
++    let f = compile_with(&fetch, "exf_fetch_blend", &unordered, &inputs)
++        .unwrap_or_else(|e| panic!("fetching multiply: {e}"));
++    assert_eq!(
++        f.interface.in_place_colors,
++        [0u32],
++        "the fetch reads color 0 in place"
++    );
++    assert!(f
++        .precision
++        .contains(&PrecisionNote::ExtendedRangeBlendWindow));
++    let l = link(&[&v, &f], &render(&r), &unordered).expect("link");
++    let states = &l.graphics.as_ref().expect("graphics").color_attachments;
++    let rgb = states[0]
++        .expect("color 0")
++        .blend
++        .expect("fixed-function multiply keeps its blend");
++    assert_eq!(
++        (rgb.src_color, rgb.dst_color, rgb.color_op),
++        (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD)
++    );
++    assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++    let alpha = states[1].expect("alpha plane").blend.expect("alpha blend");
++    assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
++    for s in [&*v, &*f] {
++        let w = relocate(s, &l.table).expect("relocate");
++        check_words_valid(&w, &s.requirements, &unordered).expect("L3");
++    }
++}
