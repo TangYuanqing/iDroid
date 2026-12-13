@@ -36,6 +36,7 @@ final class PanelLink {
     static final int POINTER_ABSOLUTE = 1;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
+    static final int USAGE_RETURN = 0x28;  // Keyboard Return (Enter)
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
