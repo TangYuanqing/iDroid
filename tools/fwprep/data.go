@@ -115,6 +115,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
+	if err := cleanAmbientPosterStores(root); err != nil {
+		return err
+	}
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
@@ -314,6 +317,53 @@ func disableDaemons(dir string, watch bool) error {
 		return err
 	}
 	return touch(migrated)
+}
+
+// StandBy-only (PRPosterRoleAmbient) poster provider bundle IDs whose presence inside
+// PRBPosterExtensionDataStore/<schema>/Extensions marks a store populated before
+// launchdDisabledAppExtensions pruned StandBy extensions: its SQLite database still holds
+// PRPosterRoleAmbient configurations that crash-loop PosterBoard every 4 s on boot.
+var ambientPosterExtensionIDs = []string{
+	"com.apple.ClockPoster.ClockPosterExtension",
+	"com.apple.PhotosUIPrivate.PhotosAmbientPosterProvider",
+	"com.apple.ambient.AmbientUI.InfographPoster",
+}
+
+// cleanAmbientPosterStores removes PosterKit's transient staging and trash directories
+// accumulated from earlier StandBy (PRPosterRoleAmbient) refresh crash loops, and resets
+// PRBPosterExtensionDataStore once if it still contains StandBy provider entries from an
+// older boot (its SQLite database retains PRPosterRoleAmbient references that crash-loop
+// PosterBoard every 4 s once those extensions are pruned; once reset, PosterBoard
+// regenerates a clean Lock Screen / Home Screen store without StandBy providers). Clean
+// stores without StandBy providers are left untouched.
+func cleanAmbientPosterStores(root string) error {
+	appSupport := filepath.Join(root, "private/var/mobile/Library/Application Support")
+	posterKit := filepath.Join(appSupport, "com.apple.PosterKit")
+	for _, sub := range []string{"temp", "trash"} {
+		if err := os.RemoveAll(filepath.Join(posterKit, sub)); err != nil {
+			return err
+		}
+	}
+	store := filepath.Join(appSupport, "PRBPosterExtensionDataStore")
+	schemas, err := os.ReadDir(store)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, schema := range schemas {
+		if !schema.IsDir() {
+			continue
+		}
+		extDir := filepath.Join(store, schema.Name(), "Extensions")
+		for _, id := range ambientPosterExtensionIDs {
+			if _, err := os.Stat(filepath.Join(extDir, id)); err == nil {
+				return os.RemoveAll(store)
+			}
+		}
+	}
+	return nil
 }
 
 // touch makes an empty file where there is none, and gives it the time now.

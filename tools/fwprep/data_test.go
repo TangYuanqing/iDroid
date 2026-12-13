@@ -164,8 +164,12 @@ func TestPruneLaunchdCache(t *testing.T) {
 	origDoc := map[string]any{
 		"VersionNumber": uint64(42),
 		"AppExtensions": map[string]any{
-			"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex": map[string]any{"_executablePath": "mercury"},
-			"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex":   map[string]any{"_executablePath": "photos"},
+			"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex":                       map[string]any{"_executablePath": "mercury"},
+			"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex":                         map[string]any{"_executablePath": "photos"},
+			"/System/Library/ExtensionKit/Extensions/AmbientPhotoFramePosterProvider.appex":              map[string]any{"_executablePath": "ambient-photos"},
+			"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex":                         map[string]any{"_executablePath": "clock"},
+			"/System/Library/PrivateFrameworks/AmbientUI.framework/PlugIns/InfographPoster.appex":        map[string]any{"_executablePath": "infograph"},
+			"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex": map[string]any{"_executablePath": "clock-fw"},
 		},
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{
@@ -226,6 +230,11 @@ func TestPruneLaunchdCache(t *testing.T) {
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; !ok {
 		t.Fatalf("PhotosPosterProvider was removed from AppExtensions: a chosen poster needs its extension")
 	}
+	for _, ax := range launchdDisabledAppExtensions {
+		if _, ok := appex[ax]; ok {
+			t.Fatalf("StandBy-only extension %q was not pruned from AppExtensions", ax)
+		}
+	}
 	lds := got["LaunchDaemons"].(map[string]any)
 
 	sb := lds["/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"].(map[string]any)
@@ -260,5 +269,52 @@ func TestPruneLaunchdCache(t *testing.T) {
 	os.Remove(filepath.Join(xpcDir, ".launchd.pruned"))
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("re-prune from .orig: %v", err)
+	}
+}
+
+func TestCleanAmbientPosterStores(t *testing.T) {
+	root := t.TempDir()
+	appSupport := filepath.Join(root, "private/var/mobile/Library/Application Support")
+	tempFile := filepath.Join(appSupport, "com.apple.PosterKit/temp/com.apple.ClockPoster.ClockPosterExtension_1/staged")
+	trashFile := filepath.Join(appSupport, "com.apple.PosterKit/trash/com.apple.MercuryPoster_2/staged")
+	storeFile := filepath.Join(appSupport, "PRBPosterExtensionDataStore/61/PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3")
+	mercuryFile := filepath.Join(appSupport, "PRBPosterExtensionDataStore/61/Extensions/com.apple.MercuryPoster/uuid/contents")
+	for _, f := range []string{tempFile, trashFile, storeFile, mercuryFile} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanAmbientPosterStores(root); err != nil {
+		t.Fatalf("cleanAmbientPosterStores (clean store): %v", err)
+	}
+	for _, removed := range []string{
+		filepath.Join(appSupport, "com.apple.PosterKit/temp"),
+		filepath.Join(appSupport, "com.apple.PosterKit/trash"),
+	} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed, stat err=%v", removed, err)
+		}
+	}
+	if _, err := os.Stat(storeFile); err != nil {
+		t.Fatalf("clean PRBPosterExtensionDataStore should remain untouched: %v", err)
+	}
+
+	// An older store containing a StandBy provider directory is removed once so PosterBoard
+	// rebuilds a clean Lock Screen store without PRPosterRoleAmbient rows.
+	ambientExt := filepath.Join(appSupport, "PRBPosterExtensionDataStore/61/Extensions/com.apple.ClockPoster.ClockPosterExtension/uuid/contents")
+	if err := os.MkdirAll(filepath.Dir(ambientExt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ambientExt, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanAmbientPosterStores(root); err != nil {
+		t.Fatalf("cleanAmbientPosterStores (poisoned store): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(appSupport, "PRBPosterExtensionDataStore")); !os.IsNotExist(err) {
+		t.Fatalf("expected poisoned PRBPosterExtensionDataStore removed, stat err=%v", err)
 	}
 }

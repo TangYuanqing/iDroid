@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:43:27 +0800
+Subject: [PATCH] runtime: emit purely in-place framebuffer-fetch triangle
+ splits in one draw pass
+
+Restart once before splitting a multi-triangle framebuffer-fetch draw (flushing earlier CCU writes on Qualcomm's proprietary Adreno 750 driver so rounded corners never read fast-cleared black), then emit every triangle of a purely in-place list inside a single draw() call with per-triangle BY_REGION barriers instead of recursing through draw() once per triangle. Keep the recursive draw() path when a draw also refreshes a shadow copy.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 159 +++++++++++++-----
+ .../metal2vulkan-runtime/src/tests/fetch.rs   |   8 +
+ 2 files changed, 126 insertions(+), 41 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..3ae3a734e1517f11eadaba7541637d380e28f8ab 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -998,6 +998,25 @@ pub struct RenderCommandEncoder {
+     dirty_offsets: [u32; TABLES],
+ }
+ 
++/// Emit the subpass self-dependency `BY_REGION` memory barrier ordering earlier colour
++/// attachment writes before later input-attachment reads of the same pixel.
++fn emit_in_place_barrier(core: &Core, command: vk::CommandBuffer, building: &mut Building) {
++    let barrier = [vk::MemoryBarrier2::default()
++        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
++        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
++        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
++        .dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ)];
++    let dependency = vk::DependencyInfo::default()
++        .dependency_flags(vk::DependencyFlags::BY_REGION)
++        .memory_barriers(&barrier);
++    // SAFETY: the command buffer is inside the pass's subpass, whose render pass object has the
++    // dependency of the subpass on itself with these scopes, by region
++    // (`VUID-vkCmdPipelineBarrier2-None-07889`).
++    unsafe { core.device.cmd_pipeline_barrier2(command, &dependency) };
++    building.count(Metric::OtherBarriers);
++    building.count(Metric::InPassBarriers);
++}
++
+ impl CommandBuffer {
+     /// `renderCommandEncoderWithDescriptor:`: begins `descriptor`'s pass, one
+     /// `vkCmdBeginRendering` between the pass's first barrier and its commands. The command
+@@ -2820,20 +2839,7 @@ impl RenderCommandEncoder {
+             self.in_place_owed || self.in_place_first_pending
+         };
+         if needs_barrier {
+-            let barrier = [vk::MemoryBarrier2::default()
+-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+-                .dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ)];
+-            let dependency = vk::DependencyInfo::default()
+-                .dependency_flags(vk::DependencyFlags::BY_REGION)
+-                .memory_barriers(&barrier);
+-            // SAFETY: the command buffer is inside the pass's subpass, whose render pass object
+-            // has the dependency of the subpass on itself with these scopes, by region
+-            // (`VUID-vkCmdPipelineBarrier2-None-07889`).
+-            unsafe { core.device.cmd_pipeline_barrier2(self.command, &dependency) };
+-            building.count(Metric::OtherBarriers);
+-            building.count(Metric::InPassBarriers);
++            emit_in_place_barrier(core, self.command, building);
+         }
+         self.in_place_owed = false;
+         self.in_place_first_pending = false;
+@@ -3830,10 +3836,15 @@ impl RenderCommandEncoder {
+             }
+         };
+         // Without rasterization ordering, preserve the order of framebuffer fetches by
+-        // issuing one triangle at a time so the in-pass barrier can order their reads.
+-        // Restart before the list to store and reload the attachments. On Adreno 750 this
+-        // avoids black edges on in-place reads, without copying attachments per triangle.
+-        // Skip draws whose shaders can observe the split or whose results prevent it.
++        // issuing one triangle at a time with an in-pass `BY_REGION` barrier between triangles.
++        // Restart once before the split list to store and reload the attachments — on Qualcomm's
++        // proprietary Adreno 750 driver (FlexRender SYSMEM mode), an in-pass barrier alone does
++        // not flush earlier draws' CCU writes to Texture Processor L1 before the split draw's
++        // `subpassLoad`, leaving fast-cleared black corners — while keeping all triangles of a
++        // purely in-place list inside one `draw()` pass without `T` recursive `draw()` calls or
++        // copying attachments per triangle. Skip draws whose shaders can observe the split or
++        // whose results prevent it. When a draw also fetches an attachment through a shadow copy,
++        // keep the recursive draw path so each triangle refreshes the shadow before reading it.
+         let separate_fetch_triangles = self.own_inputs()
+             && !self.core.raster_order
+             && self.pass.samples == vk::SampleCountFlags::TYPE_1
+@@ -3847,13 +3858,24 @@ impl RenderCommandEncoder {
+             && !draws.reads_primitive_id
+             && !draws.writes_memory
+             && draws.stencil_bit.is_none();
+-        if separate_fetch_triangles {
++        let purely_in_place = separate_fetch_triangles
++            && draws.fetched.is_empty()
++            && draws.in_place_colors.iter().all(|&color| {
++                self.pass
++                    .colors
++                    .get(color as usize)
++                    .and_then(Option::as_ref)
++                    .is_some_and(crate::render_pass::own_input)
++            });
++        let split_in_place_triangles = if separate_fetch_triangles && !purely_in_place {
+             match call {
+-                Call::Direct { vertex_start, vertex_count }
+-                    if !draws.reads_draw_bases
+-                        && vertex_count > 3
+-                        && vertex_count.is_multiple_of(3)
+-                        && vertex_start.checked_add(vertex_count).is_some() =>
++                Call::Direct {
++                    vertex_start,
++                    vertex_count,
++                } if !draws.reads_draw_bases
++                    && vertex_count > 3
++                    && vertex_count.is_multiple_of(3)
++                    && vertex_start.checked_add(vertex_count).is_some() =>
+                 {
+                     self.order_fetch_split()?;
+                     for offset in (0..vertex_count).step_by(3) {
+@@ -3896,9 +3918,26 @@ impl RenderCommandEncoder {
+                     }
+                     return Ok(());
+                 }
+-                _ => {}
++                _ => false,
+             }
+-        }
++        } else {
++            purely_in_place
++                && match call {
++                    Call::Direct {
++                        vertex_start,
++                        vertex_count,
++                    } => {
++                        !draws.reads_draw_bases
++                            && vertex_count > 3
++                            && vertex_count.is_multiple_of(3)
++                            && vertex_start.checked_add(vertex_count).is_some()
++                    }
++                    Call::Indexed { index_count, .. } => {
++                        index_count > 3 && index_count.is_multiple_of(3)
++                    }
++                    _ => false,
++                }
++        };
+         let index_buffer = index.map(|(buffer, ..)| buffer);
+         if self.dirty_offsets != [0; TABLES] {
+             let updated = self.facts.held
+@@ -3925,6 +3964,9 @@ impl RenderCommandEncoder {
+                 self.push_filled = false;
+             }
+         }
++        if split_in_place_triangles {
++            self.order_fetch_split()?;
++        }
+         // A state that may reach a 4:2:2 texture through a handle draws through its content for
+         // one while one lives on the device, and so for a texture held in two planes: a change of
+         // either binds its content again.
+@@ -4404,14 +4446,31 @@ impl RenderCommandEncoder {
+                         Some((_, buffer, offset, ty)),
+                     ) => {
+                         device.cmd_bind_index_buffer(command, buffer, offset, ty);
+-                        device.cmd_draw_indexed(
+-                            command,
+-                            index_count,
+-                            instance_count,
+-                            0,
+-                            base_vertex,
+-                            base_instance,
+-                        );
++                        if split_in_place_triangles {
++                            for tri in (0..index_count).step_by(3) {
++                                if tri > 0 {
++                                    emit_in_place_barrier(core, command, building);
++                                    building.count(Metric::AttachmentInPlaceReads);
++                                }
++                                device.cmd_draw_indexed(
++                                    command,
++                                    3,
++                                    instance_count,
++                                    tri,
++                                    base_vertex,
++                                    base_instance,
++                                );
++                            }
++                        } else {
++                            device.cmd_draw_indexed(
++                                command,
++                                index_count,
++                                instance_count,
++                                0,
++                                base_vertex,
++                                base_instance,
++                            );
++                        }
+                     }
+                     (
+                         Call::Direct {
+@@ -4419,13 +4478,31 @@ impl RenderCommandEncoder {
+                             vertex_count,
+                         },
+                         _,
+-                    ) => device.cmd_draw(
+-                        command,
+-                        vertex_count,
+-                        instance_count,
+-                        vertex_start,
+-                        base_instance,
+-                    ),
++                    ) => {
++                        if split_in_place_triangles {
++                            for tri in (0..vertex_count).step_by(3) {
++                                if tri > 0 {
++                                    emit_in_place_barrier(core, command, building);
++                                    building.count(Metric::AttachmentInPlaceReads);
++                                }
++                                device.cmd_draw(
++                                    command,
++                                    3,
++                                    instance_count,
++                                    vertex_start + tri,
++                                    base_instance,
++                                );
++                            }
++                        } else {
++                            device.cmd_draw(
++                                command,
++                                vertex_count,
++                                instance_count,
++                                vertex_start,
++                                base_instance,
++                            );
++                        }
++                    }
+                     (
+                         Call::Patches {
+                             patch_start,
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index c151ff62d38ccbc8d661650e11aab8eff95f83cb..c4c2279ee731e9738618c1bfd5f1db94569089d1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -64,6 +64,7 @@ mod on_device {
+         in_place_reads: u64,
+         copies: u64,
+         copy_bytes: u64,
++        interrupts: u64,
+     }
+ 
+     /// How a fetching draw reads its attachment.
+@@ -194,6 +195,7 @@ mod on_device {
+             in_place_reads: after.attachment_in_place_reads - before.attachment_in_place_reads,
+             copies: after.attachment_read_copies - before.attachment_read_copies,
+             copy_bytes: after.attachment_read_copy_bytes - before.attachment_read_copy_bytes,
++            interrupts: after.rendering_interrupts - before.rendering_interrupts,
+         };
+         (drew, counted)
+     }
+@@ -209,6 +211,7 @@ mod on_device {
+             in_place_reads: 0,
+             copies: 0,
+             copy_bytes: 0,
++            interrupts: 0,
+         };
+         match form {
+             // One barrier before each fetching draw after the first; every draw through the loop.
+@@ -297,6 +300,7 @@ mod on_device {
+             in_place_reads: a.in_place_reads - b.in_place_reads,
+             copies: a.copies - b.copies,
+             copy_bytes: a.copy_bytes - b.copy_bytes,
++            interrupts: a.interrupts - b.interrupts,
+         }
+     }
+ 
+@@ -330,6 +334,10 @@ mod on_device {
+             drew.expect("one draw with two fully overlapping triangles");
+             assert_eq!(counted.in_place_reads, 2, "{name}: one input read per triangle");
+             assert_eq!(counted.copies, 0, "{name}: no shadow copies");
++            assert_eq!(
++                counted.interrupts, 1,
++                "{name}: one pass restart before the split list, none between its triangles"
++            );
+             let texel: Vec<u8> = [4u32, 8, 12, 25].into_iter().flat_map(u32::to_le_bytes).collect();
+             assert_eq!(read(&color, 16), texel.repeat((SIDE * SIDE) as usize), "{name}");
+ 
