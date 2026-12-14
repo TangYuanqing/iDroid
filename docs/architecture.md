@@ -174,11 +174,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 `app/` (package `dev.idroid.panel`, plain Java + JNI, built without Gradle via
 `scripts/build-apk.sh`):
 
-- **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
+- **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`, `OrientationLockSync.java`).** Shows the
   panel full-screen under Android's hidden system bars and around camera cutouts (sized as
   large as fits when aspect ratios differ). There are no on-screen hardware buttons:
   Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
-  iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
+  iOS's ring/silent switch (silent or vibrate is silent), Android's auto-rotate lock and
+  iOS's Control Center orientation lock stay synchronized through `idroid-installd`
+  (`/dev/idroid-orientation-lock` and `AXSpringBoardServer`, updating only the app window's
+  orientation without `WRITE_SETTINGS`), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
   starts at an edge.

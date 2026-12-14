@@ -52,6 +52,8 @@
 + (instancetype)server;
 - (BOOL)showControlCenter:(BOOL)show;
 - (BOOL)showNotificationCenter:(BOOL)show;
+- (BOOL)isOrientationLocked;
+- (void)setOrientationLocked:(BOOL)locked;
 @end
 
 @interface MCMContainer : NSObject
@@ -71,6 +73,69 @@ static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
 
+static IDroidAXServer* axSpringBoardServer(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
+  });
+  Class cls = NSClassFromString(@"AXSpringBoardServer");
+  return [cls respondsToSelector:@selector(server)] ? [cls server] : nil;
+}
+
+static dispatch_queue_t orientationLockQueue(void) {
+  static dispatch_queue_t q;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    q = dispatch_queue_create("dev.idroid.orientation-lock", DISPATCH_QUEUE_SERIAL);
+  });
+  return q;
+}
+
+static BOOL gSpringBoardReady = NO;
+static int gLastOrientationLock = -1;
+
+static void reportOrientationLock(BOOL locked) {
+  int fd = open("/dev/idroid-orientation-lock", O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    NSLog(@"orientation-lock: %s", strerror(errno));
+    return;
+  }
+  const char *val = locked ? "1\n" : "0\n";
+  ssize_t n = write(fd, val, 2);
+  int err = errno;
+  close(fd);
+  if (n != 2) {
+    NSLog(@"orientation-lock write: %s", strerror(err));
+    return;
+  }
+  gLastOrientationLock = locked ? 1 : 0;
+}
+
+static void publishOrientationLock(BOOL force, BOOL fallbackLocked) {
+  if (!gSpringBoardReady) return;
+  IDroidAXServer *server = axSpringBoardServer();
+  BOOL locked = [server respondsToSelector:@selector(isOrientationLocked)]
+      ? [server isOrientationLocked]
+      : fallbackLocked;
+  if (force || gLastOrientationLock != (locked ? 1 : 0)) reportOrientationLock(locked);
+}
+
+static void watchOrientationLock(void) {
+  dispatch_queue_t q = orientationLockQueue();
+  dispatch_async(q, ^{
+    if (access(kHomeReady, F_OK) == 0) {
+      gSpringBoardReady = YES;
+      publishOrientationLock(YES, NO);
+    }
+  });
+  static int token;
+  notify_register_dispatch("com.apple.backboardd.orientationlock", &token, q, ^(int t) {
+    uint64_t state = 0;
+    notify_get_state(t, &state);
+    publishOrientationLock(NO, state != 0);
+  });
+}
+
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
 // appear by its name).
 static void watchHome(void) {
@@ -86,8 +151,13 @@ static void watchHome(void) {
     if (fd >= 0 && close(fd) != 0) written = false;
     if (!written || rename(part, kHomeReady) != 0)
       NSLog(@"%s: %s", kHomeReady, strerror(errno));
-    else
+    else {
       NSLog(@"the Home Screen is up");
+      dispatch_async(orientationLockQueue(), ^{
+        gSpringBoardReady = YES;
+        publishOrientationLock(YES, NO);
+      });
+    }
   });
 }
 
@@ -478,14 +548,24 @@ static void scan(void) {
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
   if (command == 'D') { checkNetwork(); return; }
+  if (command == 'R' || command == 'r') {
+    BOOL want = (command == 'R');
+    dispatch_async(orientationLockQueue(), ^{
+      IDroidAXServer *server = axSpringBoardServer();
+      if (!server || ![server respondsToSelector:@selector(setOrientationLocked:)]) return;
+      BOOL known = [server respondsToSelector:@selector(isOrientationLocked)];
+      if (!known || [server isOrientationLocked] != want) {
+        [server setOrientationLocked:want];
+      } else {
+        // Already in the requested state: still publish so Android clears pending sync.
+        reportOrientationLock(want);
+      }
+    });
+    return;
+  }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-      dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
-    });
-    Class cls = NSClassFromString(@"AXSpringBoardServer");
-    IDroidAXServer *server = [cls respondsToSelector:@selector(server)] ? [cls server] : nil;
+    IDroidAXServer *server = axSpringBoardServer();
     BOOL ok = command == 'C'
         ? ([server respondsToSelector:@selector(showControlCenter:)] && [server showControlCenter:YES])
         : ([server respondsToSelector:@selector(showNotificationCenter:)] && [server showNotificationCenter:YES]);
@@ -560,6 +640,7 @@ static void watchControls(void) {
 int main(void) {
   @autoreleasepool {
     watchControls();
+    watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];

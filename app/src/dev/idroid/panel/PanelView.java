@@ -331,6 +331,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onConnection(link, false);
     }
 
+    /** Whether the guest panel is currently displayed in landscape (quarterTurns 1 or 3). */
+    boolean isLandscape() {
+        synchronized (lock) { return (quarterTurns & 1) != 0; }
+    }
+
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
         if (watch || mac) return;
