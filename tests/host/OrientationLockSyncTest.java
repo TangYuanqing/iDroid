@@ -123,7 +123,9 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState portrait = new OrientationLockSyncState(true, true);
         portrait.onFreshBoot(true);
         OrientationLockSyncState.Decision ready = portrait.onHomeReady(true, 1000L);
-        check(pushes(ready, true, 0L, false), "upright iPad pushes lock at once");
+        check(pushes(ready, true, SETTLE, true) && ready.activityMode == FOLLOW,
+                "upright iPad lifts any held lock and locks after the settle time");
+        check(portrait.pendingDeadlineMs() == 1000L + SETTLE + ECHO, "that lock is due with its echo window");
 
         OrientationLockSyncState unlocked = new OrientationLockSyncState(true, false);
         unlocked.onFreshBoot(false);
@@ -158,10 +160,12 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState pad = synced(true, false, 100L);
 
         OrientationLockSyncState.Decision padLock = pad.onAndroidChanged(true, true, 200L);
-        check(pushes(padLock, true, 0L, false) && padLock.activityMode == FOLLOW,
-                "iPad live Android lock pushes lock and follows Android until confirmed");
-        pad.onPushSent(200L);
-        pad.onGuestReport(true, 250L);
+        check(pushes(padLock, true, SETTLE, true) && padLock.activityMode == FOLLOW,
+                "iPad live Android lock is set after the settle time and follows Android until confirmed");
+        pad.onGuestReport(false, 230L);
+        check(pad.hasPendingPush(), "the echo of the unlock ahead of it is not the lock's");
+        pad.onPushSent(200L + SETTLE);
+        pad.onGuestReport(true, 250L + SETTLE);
         check(pad.activityMode() == CURRENT, "iPad confirmed lock keeps the current orientation");
 
         OrientationLockSyncState.Decision padUnlock = pad.onAndroidChanged(false, true, 300L);
@@ -209,10 +213,10 @@ public final class OrientationLockSyncTest {
         s.onPushSent(1000L);
         s.onGuestReport(false, 1050L);
         OrientationLockSyncState.Decision off = s.onAndroidChanged(true, true, 2000L);
-        check(pushes(off, true, 0L, false) && off.activityMode == FOLLOW,
+        check(pushes(off, true, SETTLE, true) && off.activityMode == FOLLOW,
                 "Android lock after the override follows Android's frozen rotation until confirmed");
-        s.onPushSent(2000L);
-        s.onGuestReport(true, 2050L);
+        s.onPushSent(2000L + SETTLE);
+        s.onGuestReport(true, 2050L + SETTLE);
         check(s.activityMode() == CURRENT, "then keeps the orientation iPadOS locked");
     }
 
@@ -273,9 +277,103 @@ public final class OrientationLockSyncTest {
         n.onHomeReady(true, 1000L);
         n.onPushSent(1000L);
         n.onEchoWindowExpired(-1, 1000L + ECHO);
-        check(n.hasPendingPush() && n.pendingDeadlineMs() == 0L, "no report at all keeps the push unsent");
+        check(n.hasPendingPush() && n.pendingDeadlineMs() == 0L, "no report at all keeps the push, with no timer");
         OrientationLockSyncState.Decision retry = n.onResumeRunning(true, -1, true, 9000L);
         check(pushes(retry, true, 0L, false), "and resume sends it again");
+        OrientationLockSyncState.Decision again = n.onHomeReady(true, 9500L);
+        check(pushes(again, true, 0L, false), "as does the next Home Screen");
+    }
+
+    private static void testLateAnswer() {
+        // The helper answered after the echo window, with no report before it.
+        OrientationLockSyncState s = new OrientationLockSyncState(false, true);
+        s.onFreshBoot(true);
+        s.onHomeReady(true, 1000L);
+        s.onPushSent(1000L);
+        s.onEchoWindowExpired(-1, 1000L + ECHO);
+        OrientationLockSyncState.Decision late = s.onGuestReport(true, 1000L + ECHO + 2000L);
+        check(!late.shouldPush && !s.hasPendingPush() && late.activityMode == PORTRAIT,
+                "a late echo confirms the push");
+        check(s.syncedAndroid() == 1, "and records Android's setting");
+        OrientationLockSyncState.Decision cc = s.onGuestReport(false, 1000L + ECHO + 3000L);
+        check(cc.activityMode == OVERRIDE, "a Control Center unlock after it takes effect");
+
+        // The first report after a silent window is iOS's own choice when it differs.
+        OrientationLockSyncState d = new OrientationLockSyncState(false, true);
+        d.onFreshBoot(true);
+        d.onHomeReady(true, 1000L);
+        d.onPushSent(1000L);
+        d.onEchoWindowExpired(-1, 1000L + ECHO);
+        OrientationLockSyncState.Decision own = d.onGuestReport(false, 1000L + ECHO + 2000L);
+        check(!d.hasPendingPush() && own.activityMode == OVERRIDE, "a late report that differs is iOS's own");
+        OrientationLockSyncState.Decision relock = d.onGuestReport(true, 1000L + ECHO + 3000L);
+        check(relock.activityMode == PORTRAIT, "and later Control Center changes are followed");
+
+        // A late echo read only on resume.
+        OrientationLockSyncState r = new OrientationLockSyncState(false, true);
+        r.onFreshBoot(true);
+        r.onHomeReady(true, 1000L);
+        r.onPushSent(1000L);
+        r.onEchoWindowExpired(-1, 1000L + ECHO);
+        OrientationLockSyncState.Decision resumed = r.onResumeRunning(true, 1, true, 20000L);
+        check(!resumed.shouldPush && !r.hasPendingPush(), "resume confirms a late echo in the file");
+        OrientationLockSyncState o = new OrientationLockSyncState(false, true);
+        o.onFreshBoot(true);
+        o.onHomeReady(true, 1000L);
+        o.onPushSent(1000L);
+        o.onEchoWindowExpired(-1, 1000L + ECHO);
+        OrientationLockSyncState.Decision taken = o.onResumeRunning(true, 0, true, 20000L);
+        check(!taken.shouldPush && !o.hasPendingPush() && taken.activityMode == OVERRIDE,
+                "resume takes a late report that differs as iOS's own");
+    }
+
+    private static void testPadRespring() {
+        // Android locked, iPadOS's lock confirmed in landscape; SpringBoard restarts.
+        OrientationLockSyncState s = synced(true, true, 100L);
+        OrientationLockSyncState.Decision again = s.onHomeReady(false, 5000L);
+        check(pushes(again, true, FALLBACK, true) && again.activityMode == CURRENT,
+                "respring of a turned iPad lifts its lock, and the window keeps its orientation");
+        check(s.syncedAndroid() == 1, "Android's setting stays recorded meanwhile");
+        s.onGuestReport(false, 5100L);
+        check(s.hasPendingPush() && s.activityMode() == CURRENT, "the lift's echo moves nothing");
+        OrientationLockSyncState.Decision settled = s.onOrientationSettled(5600L);
+        check(pushes(settled, true, SETTLE, false) && settled.activityMode == CURRENT,
+                "the lock goes back once the panel has turned SpringBoard");
+        s.onPushSent(5600L + SETTLE);
+        s.onGuestReport(true, 5700L + SETTLE);
+        check(!s.hasPendingPush() && s.activityMode() == CURRENT && s.syncedAndroid() == 1,
+                "and is confirmed");
+
+        // iPadOS's own lock (Android unlocked) is put back the same way.
+        OrientationLockSyncState own = synced(true, false, 100L);
+        own.onGuestReport(true, 500L);
+        OrientationLockSyncState.Decision ownAgain = own.onHomeReady(false, 5000L);
+        check(pushes(ownAgain, true, FALLBACK, true) && ownAgain.activityMode == CURRENT,
+                "iPadOS's own lock is put back after a respring");
+        check(own.syncedAndroid() == 0, "with Android's setting still recorded");
+
+        // A lock that did not take: iOS's answer is followed.
+        OrientationLockSyncState lost = synced(true, true, 100L);
+        lost.onHomeReady(false, 5000L);
+        lost.onOrientationSettled(5600L);
+        lost.onPushSent(5600L + SETTLE);
+        lost.onEchoWindowExpired(0, 5600L + SETTLE + ECHO);
+        check(!lost.hasPendingPush() && lost.activityMode() == OVERRIDE, "a lock iPadOS refused is not insisted on");
+
+        // Upright, unlocked or iPhone: nothing to put back.
+        OrientationLockSyncState upright = synced(true, true, 100L);
+        check(!upright.onHomeReady(true, 5000L).shouldPush, "an upright iPad's respring pushes nothing");
+        OrientationLockSyncState unlocked = synced(true, false, 100L);
+        check(!unlocked.onHomeReady(false, 5000L).shouldPush, "an unlocked iPad's respring pushes nothing");
+        OrientationLockSyncState phone = synced(false, true, 100L);
+        check(!phone.onHomeReady(false, 5000L).shouldPush, "an iPhone's respring pushes nothing");
+
+        // Android changes while the lock is being put back: Android's setting goes.
+        OrientationLockSyncState flip = synced(true, true, 100L);
+        flip.onHomeReady(false, 5000L);
+        OrientationLockSyncState.Decision on = flip.onAndroidChanged(false, false, 5200L);
+        check(pushes(on, false, 0L, false) && on.activityMode == FOLLOW, "an Android unlock replaces it");
+        check(!flip.onOrientationSettled(5600L).shouldPush, "and the lock is not set afterwards");
     }
 
     private static void testPushFailureRetry() {
@@ -319,7 +417,7 @@ public final class OrientationLockSyncTest {
         s3.onHomeReady(false, 100L);
         s3.onPushFailed();
         OrientationLockSyncState.Decision r5 = s3.onResumeRunning(true, 1, true, 500L);
-        check(pushes(r5, true, 0L, false), "an unsent lock is sent even when iOS already reports locked");
+        check(pushes(r5, true, SETTLE, true), "an unsent lock is sent (lifted first) even when iOS already reports locked");
     }
 
     private static void testReattach() {
@@ -345,10 +443,30 @@ public final class OrientationLockSyncTest {
         silent.onReattach(true, 1, -1);
         check(silent.hasPendingPush(), "reattach without iOS's report seeds Android's setting");
 
-        // iPad locked by iPadOS keeps its orientation.
-        OrientationLockSyncState pad = new OrientationLockSyncState(true, false);
-        OrientationLockSyncState.Decision padKeep = pad.onReattach(false, 0, 1);
-        check(!padKeep.shouldPush && padKeep.activityMode == CURRENT, "reattached iPad lock keeps the orientation");
+        // iPad locked by iPadOS (Android locked in landscape; unlocked, turned, locked again in
+        // Control Center). The new window took Android's rotation, which may not be the one
+        // iPadOS locked: the lock is put back facing the window's way.
+        OrientationLockSyncState pad = new OrientationLockSyncState(true, true);
+        OrientationLockSyncState.Decision padKeep = pad.onReattach(true, 1, 1);
+        check(!padKeep.shouldPush && padKeep.activityMode == CURRENT && pad.syncedAndroid() == 1,
+                "reattached iPad lock keeps the window as it is");
+        OrientationLockSyncState.Decision padHome = pad.onHomeReady(false, 1000L);
+        check(pushes(padHome, true, FALLBACK, true) && padHome.activityMode == CURRENT,
+                "and lifts iPadOS's lock until the panel has turned SpringBoard");
+        OrientationLockSyncState.Decision padSettled = pad.onOrientationSettled(1400L);
+        check(pushes(padSettled, true, SETTLE, false), "then sets it facing the window's way");
+        pad.onPushSent(1400L + SETTLE);
+        pad.onGuestReport(true, 1500L + SETTLE);
+        check(!pad.hasPendingPush() && pad.activityMode() == CURRENT, "which iPadOS confirms");
+
+        OrientationLockSyncState upright = new OrientationLockSyncState(true, false);
+        upright.onReattach(false, 0, 1);
+        check(pushes(upright.onHomeReady(true, 1000L), true, SETTLE, true),
+                "an upright reattached iPad lifts the lock too: SpringBoard may face another way");
+        OrientationLockSyncState padOpen = new OrientationLockSyncState(true, true);
+        padOpen.onReattach(true, 1, 0);
+        check(!padOpen.hasPendingPush() && !padOpen.onHomeReady(false, 1000L).shouldPush,
+                "an unlocked reattached iPad pushes nothing");
     }
 
     private static void testParseReport() {
@@ -372,6 +490,8 @@ public final class OrientationLockSyncTest {
         testPadRelockAfterOverride();
         testEchoWindow();
         testEchoWindowExpiryWithoutReport();
+        testLateAnswer();
+        testPadRespring();
         testPushFailureRetry();
         testResumeRunning();
         testReattach();

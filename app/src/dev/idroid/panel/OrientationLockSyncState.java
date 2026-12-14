@@ -10,7 +10,13 @@ package dev.idroid.panel;
  * Screen is up); iOS's own lock (Control Center) only moves the app's window. A push waits
  * for iOS to echo it: a report from before the command arrived is ignored for
  * {@link #PUSH_ECHO_WINDOW_MS}, and when that window ends without the echo, what iOS last
- * reported is taken ({@link #onEchoWindowExpired}).
+ * reported is taken ({@link #onEchoWindowExpired}); with no report at all, iOS's first one.
+ *
+ * <p>iPadOS locks the orientation SpringBoard shows, so a tablet's lock is set only once
+ * SpringBoard shows the panel's: it is lifted first (a lock iPadOS holds may face another way)
+ * and set again once the panel has re-sent its orientation. iPadOS's own lock is put back
+ * that way too when SpringBoard starts again (a respring) and for an app process that finds
+ * the system running.
  *
  * <p>Kept free of Android framework dependencies so host JVM tests can verify
  * every transition directly.
@@ -25,12 +31,15 @@ final class OrientationLockSyncState {
     /** iPadOS locked the orientation it shows: the window keeps its current one (LOCKED). */
     static final int MODE_LOCKED_CURRENT = 3;
 
-    /** idroid-installd answers a command from a helper process it starts for it, in well under this. */
+    /**
+     * idroid-installd answers a command from a helper process it starts for it, usually in
+     * well under this; an answer that comes later still settles the push.
+     */
     static final long PUSH_ECHO_WINDOW_MS = 3000L;
     /**
-     * A tablet that is not upright is locked only once the panel has re-sent its orientation
-     * to SpringBoard (PanelView's resync after the Home Screen appears, #1360), and this long
-     * after it, for SpringBoard to turn.
+     * A tablet is locked this long after its lock is lifted, or, when it is not upright, after
+     * the panel has re-sent its orientation to SpringBoard (PanelView's resync after the Home
+     * Screen appears, #1360): for SpringBoard to turn to the panel's orientation.
      */
     static final long IPAD_ORIENTATION_SETTLE_MS = 1000L;
     /** The longest such a lock waits for that re-send. */
@@ -42,8 +51,8 @@ final class OrientationLockSyncState {
         final boolean pushLocked;
         final long pushDelayMs;
         /**
-         * Unlock iOS now, ahead of the delayed lock: a lock iOS already holds (it keeps one
-         * across a respring) would otherwise hold SpringBoard upright while the panel turns it.
+         * Unlock iPadOS now, ahead of the delayed lock: a lock it already holds (it keeps one
+         * across a respring) may face another way than the panel, and would hold SpringBoard so.
          */
         final boolean unlockFirst;
 
@@ -66,8 +75,12 @@ final class OrientationLockSyncState {
     private boolean pendingPushLocked;
     private boolean pushSent;
     private boolean awaitingOrientation;
-    // Sent: until when a report that differs is taken for one from before the command.
-    // Scheduled: until when it is due with its echo window. 0: no time set.
+    // The pending lock is iPadOS's own, put back facing the panel's way (respring, reattach):
+    // the window keeps its orientation meanwhile, and Android's setting stays synced.
+    private boolean restoringLock;
+    // Sent: until when a report that differs is taken for one from before the command; 0 once
+    // that window is over with no report at all (iOS's first report settles it).
+    // Scheduled: until when it is due with its echo window. Unsent: 0.
     private long pendingPushDeadlineMs;
 
     OrientationLockSyncState(boolean isPad, boolean initialAndroidLocked) {
@@ -93,7 +106,7 @@ final class OrientationLockSyncState {
         // Until Android's lock has reached iPadOS, the window takes Android's own rotation (a
         // tablet that boots in landscape, #1360). Then it keeps the one iPadOS locked: Android's
         // rotation button must not turn the window away from it.
-        return hasPendingPush ? MODE_FOLLOW_ANDROID : MODE_LOCKED_CURRENT;
+        return hasPendingPush && !restoringLock ? MODE_FOLLOW_ANDROID : MODE_LOCKED_CURRENT;
     }
 
     boolean hasPendingPush() {
@@ -111,7 +124,7 @@ final class OrientationLockSyncState {
      * system running can tell iOS's own lock from a change Android made meanwhile.
      */
     int syncedAndroid() {
-        return hasPendingPush ? -1 : (androidLocked ? 1 : 0);
+        return hasPendingPush && !restoringLock ? -1 : (androidLocked ? 1 : 0);
     }
 
     Decision onFreshBoot(boolean currentAndroidLocked) {
@@ -135,6 +148,10 @@ final class OrientationLockSyncState {
         androidLocked = currentAndroidLocked;
         clearPending();
         effectiveLocked = guestReport == 1;  // what iOS has, Control Center's choice included
+        // Which way iPadOS's lock faces is not known here, and the window may face another
+        // (it took Android's rotation before this): the lock is put back facing the window's
+        // way once the Home Screen is seen.
+        if (isPad && effectiveLocked) setRestore();
         return noPush();
     }
 
@@ -150,8 +167,8 @@ final class OrientationLockSyncState {
                     return noPush();
                 }
                 if (nowMs < pendingPushDeadlineMs) return noPush();  // still on its way
-                Decision expired = onEchoWindowExpired(currentGuestReport, nowMs);
-                if (!hasPendingPush) return expired;  // iOS's own state taken
+                if (currentGuestReport != -1) return settleSent(currentGuestReport);  // iOS's own state
+                // iOS has said nothing: sent again.
             }
             return guestReady ? push(nowMs, orientationSettled) : noPush();
         }
@@ -171,7 +188,11 @@ final class OrientationLockSyncState {
     Decision onHomeReady(boolean orientationSettled, long nowMs) {
         guestReady = true;
         if (!hasPendingPush) {
-            return noPush();
+            // SpringBoard has started again (a respring) upright, and the panel is about to
+            // turn it (#1360): iPadOS's lock would hold it upright. It is put back once
+            // SpringBoard has turned.
+            if (!isPad || !effectiveLocked || orientationSettled) return noPush();
+            setRestore();
         }
         return push(nowMs, orientationSettled);
     }
@@ -193,7 +214,8 @@ final class OrientationLockSyncState {
                 return noPush();
             }
             // Before the command went (the Home Screen's first report, the echo of an unlock
-            // ahead of a lock), or a report from before it arrived.
+            // ahead of a lock), or a report from before it arrived. After its window (or the
+            // first report after a window that ended with none), iOS's own.
             if (!pushSent || nowMs < pendingPushDeadlineMs) {
                 return noPush();
             }
@@ -205,16 +227,26 @@ final class OrientationLockSyncState {
 
     /**
      * The pending push's echo window has ended without its echo: take what iOS last reported
-     * (`guestReport`), or, with no report at all, keep the push to send again.
+     * (`guestReport`). With no report at all, iOS's first one settles it (an answer may come
+     * late), and the next Home Screen or resume sends it again; an unsent push waits for those.
      */
     Decision onEchoWindowExpired(int guestReport, long nowMs) {
         if (!hasPendingPush || pendingPushDeadlineMs == 0L || nowMs < pendingPushDeadlineMs) {
             return noPush();
         }
-        if (!pushSent || guestReport == -1) {
+        if (!pushSent) {
             onPushFailed();
             return noPush();
         }
+        if (guestReport == -1) {
+            pendingPushDeadlineMs = 0L;  // sent, its window over: any report now is iOS's answer
+            return noPush();
+        }
+        return settleSent(guestReport);
+    }
+
+    /** A sent push whose echo window is over, with iOS's report: its echo, or iOS's own choice. */
+    private Decision settleSent(int guestReport) {
         if (guestReport == (pendingPushLocked ? 1 : 0)) {
             confirm();
         } else {
@@ -241,10 +273,13 @@ final class OrientationLockSyncState {
 
     private Decision push(long nowMs, boolean orientationSettled) {
         pushSent = false;
-        if (isPad && pendingPushLocked && !orientationSettled) {
-            awaitingOrientation = true;
-            pendingPushDeadlineMs = nowMs + IPAD_ORIENTATION_FALLBACK_MS + PUSH_ECHO_WINDOW_MS;
-            return new Decision(activityMode(), true, true, IPAD_ORIENTATION_FALLBACK_MS, true);
+        if (isPad && pendingPushLocked) {
+            // Lifted now, set once SpringBoard faces the panel's way: after the panel's resync
+            // when it is not upright (at the latest at the fallback), else after the settle time.
+            awaitingOrientation = !orientationSettled;
+            long delay = orientationSettled ? IPAD_ORIENTATION_SETTLE_MS : IPAD_ORIENTATION_FALLBACK_MS;
+            pendingPushDeadlineMs = nowMs + delay + PUSH_ECHO_WINDOW_MS;
+            return new Decision(activityMode(), true, true, delay, true);
         }
         awaitingOrientation = false;
         pendingPushDeadlineMs = nowMs + PUSH_ECHO_WINDOW_MS;
@@ -257,6 +292,17 @@ final class OrientationLockSyncState {
         pendingPushLocked = locked;
         pushSent = false;
         awaitingOrientation = false;
+        restoringLock = false;
+        pendingPushDeadlineMs = 0L;
+    }
+
+    /** iPadOS's own lock (effectiveLocked) is to be set again, facing the panel's way. */
+    private void setRestore() {
+        hasPendingPush = true;
+        pendingPushLocked = true;
+        pushSent = false;
+        awaitingOrientation = false;
+        restoringLock = true;
         pendingPushDeadlineMs = 0L;
     }
 
@@ -269,6 +315,7 @@ final class OrientationLockSyncState {
         hasPendingPush = false;
         pushSent = false;
         awaitingOrientation = false;
+        restoringLock = false;
         pendingPushDeadlineMs = 0L;
     }
 
