@@ -26,7 +26,13 @@ public final class OrientationLockSyncTest {
     }
 
     private static boolean pushes(OrientationLockSyncState.Decision d, boolean locked, long delay, boolean unlockFirst) {
-        return d.shouldPush && d.pushLocked == locked && d.pushDelayMs == delay && d.unlockFirst == unlockFirst;
+        return d.shouldPush && d.pushLocked == locked && d.pushDelayMs == delay && d.unlockFirst == unlockFirst
+                && !d.resyncFirst;
+    }
+
+    /** A tablet lock released after the settle time with the panel's orientation sent again first. */
+    private static boolean resyncsThenLocks(OrientationLockSyncState.Decision d) {
+        return d.shouldPush && d.pushLocked && d.pushDelayMs == SETTLE && !d.unlockFirst && d.resyncFirst;
     }
 
     /** A system booted and synced: Android's setting confirmed by iOS at `now`. */
@@ -103,8 +109,58 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState late = new OrientationLockSyncState(true, true);
         late.onFreshBoot(true);
         late.onHomeReady(false, 1000L);
+        check(!late.onGuestReport(false, 1300L).shouldPush, "the lift's echo alone does not release the lock");
         OrientationLockSyncState.Decision lateSettled = late.onOrientationSettled(4300L);
         check(pushes(lateSettled, true, SETTLE, false), "late orientation resync still releases the lock");
+    }
+
+    private static void testPadSlowLift() {
+        // The resync goes before iOS has confirmed the lift (its helper was slow): SpringBoard
+        // may have stayed upright, so the panel's orientation is sent again before the lock.
+        OrientationLockSyncState s = new OrientationLockSyncState(true, true);
+        s.onFreshBoot(true);
+        s.onHomeReady(false, 1000L);
+        OrientationLockSyncState.Decision early = s.onOrientationSettled(1600L);
+        check(!early.shouldPush && s.hasPendingPush() && s.pendingDeadlineMs() == 1000L + FALLBACK + ECHO,
+                "a resync before the lift's confirmation keeps the lock (and its fallback) waiting");
+        check(!s.onGuestReport(true, 1800L).shouldPush, "a report that iOS still holds a lock changes nothing");
+        OrientationLockSyncState.Decision lifted = s.onGuestReport(false, 2900L);
+        check(resyncsThenLocks(lifted) && lifted.activityMode == FOLLOW,
+                "the lift's confirmation sends the orientation again and locks after the settle time");
+        check(s.pendingDeadlineMs() == 2900L + SETTLE + ECHO, "that lock is due with its echo window");
+        check(!s.onOrientationSettled(3000L).shouldPush, "a later resync does not push it twice");
+        s.onPushSent(2900L + SETTLE);
+        s.onGuestReport(true, 3000L + SETTLE);
+        check(!s.hasPendingPush() && s.activityMode() == CURRENT, "and the lock is confirmed");
+
+        // The same on a respring of a locked tablet.
+        OrientationLockSyncState r = synced(true, true, 100L);
+        r.onHomeReady(false, 5000L);
+        r.onGuestReport(true, 5100L);  // SpringBoard's startup report: still locked
+        r.onOrientationSettled(5600L);
+        OrientationLockSyncState.Decision rl = r.onGuestReport(false, 6500L);
+        check(resyncsThenLocks(rl) && rl.activityMode == CURRENT,
+                "a respring's slow lift gets another resync too, the window kept");
+
+        // No confirmation at all: the fallback still sends the lock.
+        OrientationLockSyncState f = new OrientationLockSyncState(true, true);
+        f.onFreshBoot(true);
+        f.onHomeReady(false, 1000L);
+        f.onOrientationSettled(1600L);
+        f.onPushSent(1000L + FALLBACK);
+        f.onGuestReport(true, 1100L + FALLBACK);
+        check(!f.hasPendingPush() && f.activityMode() == CURRENT, "without the lift's echo the fallback lock goes");
+
+        // A failed send forgets the waits: the retry lifts and waits again.
+        OrientationLockSyncState x = new OrientationLockSyncState(true, true);
+        x.onFreshBoot(true);
+        x.onHomeReady(false, 1000L);
+        x.onOrientationSettled(1600L);
+        x.onPushFailed();
+        OrientationLockSyncState.Decision retry = x.onResumeRunning(true, 1, false, 3000L);
+        check(pushes(retry, true, FALLBACK, true), "a retried lock lifts again");
+        check(!x.onGuestReport(false, 3200L).shouldPush, "and its echo waits for the new resync");
+        check(pushes(x.onOrientationSettled(3600L), true, SETTLE, false), "which releases it without another");
     }
 
     private static void testPadLandscapeBootFallback() {
@@ -123,9 +179,11 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState portrait = new OrientationLockSyncState(true, true);
         portrait.onFreshBoot(true);
         OrientationLockSyncState.Decision ready = portrait.onHomeReady(true, 1000L);
-        check(pushes(ready, true, SETTLE, true) && ready.activityMode == FOLLOW,
-                "upright iPad lifts any held lock and locks after the settle time");
-        check(portrait.pendingDeadlineMs() == 1000L + SETTLE + ECHO, "that lock is due with its echo window");
+        check(pushes(ready, true, FALLBACK, true) && ready.activityMode == FOLLOW,
+                "upright iPad lifts any held lock first");
+        OrientationLockSyncState.Decision lifted = portrait.onGuestReport(false, 1200L);
+        check(pushes(lifted, true, SETTLE, false), "and locks the settle time after iOS confirmed the lift");
+        check(portrait.pendingDeadlineMs() == 1200L + SETTLE + ECHO, "that lock is due with its echo window");
 
         OrientationLockSyncState unlocked = new OrientationLockSyncState(true, false);
         unlocked.onFreshBoot(false);
@@ -160,11 +218,12 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState pad = synced(true, false, 100L);
 
         OrientationLockSyncState.Decision padLock = pad.onAndroidChanged(true, true, 200L);
-        check(pushes(padLock, true, SETTLE, true) && padLock.activityMode == FOLLOW,
-                "iPad live Android lock is set after the settle time and follows Android until confirmed");
-        pad.onGuestReport(false, 230L);
-        check(pad.hasPendingPush(), "the echo of the unlock ahead of it is not the lock's");
-        pad.onPushSent(200L + SETTLE);
+        check(pushes(padLock, true, FALLBACK, true) && padLock.activityMode == FOLLOW,
+                "iPad live Android lock lifts first and follows Android until confirmed");
+        OrientationLockSyncState.Decision padLifted = pad.onGuestReport(false, 230L);
+        check(pad.hasPendingPush() && pushes(padLifted, true, SETTLE, false),
+                "the echo of the unlock ahead of it releases the lock, and is not the lock's");
+        pad.onPushSent(230L + SETTLE);
         pad.onGuestReport(true, 250L + SETTLE);
         check(pad.activityMode() == CURRENT, "iPad confirmed lock keeps the current orientation");
 
@@ -213,7 +272,7 @@ public final class OrientationLockSyncTest {
         s.onPushSent(1000L);
         s.onGuestReport(false, 1050L);
         OrientationLockSyncState.Decision off = s.onAndroidChanged(true, true, 2000L);
-        check(pushes(off, true, SETTLE, true) && off.activityMode == FOLLOW,
+        check(pushes(off, true, FALLBACK, true) && off.activityMode == FOLLOW,
                 "Android lock after the override follows Android's frozen rotation until confirmed");
         s.onPushSent(2000L + SETTLE);
         s.onGuestReport(true, 2050L + SETTLE);
@@ -355,6 +414,7 @@ public final class OrientationLockSyncTest {
         // A lock that did not take: iOS's answer is followed.
         OrientationLockSyncState lost = synced(true, true, 100L);
         lost.onHomeReady(false, 5000L);
+        lost.onGuestReport(false, 5100L);
         lost.onOrientationSettled(5600L);
         lost.onPushSent(5600L + SETTLE);
         lost.onEchoWindowExpired(0, 5600L + SETTLE + ECHO);
@@ -371,6 +431,7 @@ public final class OrientationLockSyncTest {
         // Android changes while the lock is being put back: Android's setting goes.
         OrientationLockSyncState flip = synced(true, true, 100L);
         flip.onHomeReady(false, 5000L);
+        flip.onGuestReport(false, 5100L);
         OrientationLockSyncState.Decision on = flip.onAndroidChanged(false, false, 5200L);
         check(pushes(on, false, 0L, false) && on.activityMode == FOLLOW, "an Android unlock replaces it");
         check(!flip.onOrientationSettled(5600L).shouldPush, "and the lock is not set afterwards");
@@ -417,7 +478,7 @@ public final class OrientationLockSyncTest {
         s3.onHomeReady(false, 100L);
         s3.onPushFailed();
         OrientationLockSyncState.Decision r5 = s3.onResumeRunning(true, 1, true, 500L);
-        check(pushes(r5, true, SETTLE, true), "an unsent lock is sent (lifted first) even when iOS already reports locked");
+        check(pushes(r5, true, FALLBACK, true), "an unsent lock is sent (lifted first) even when iOS already reports locked");
     }
 
     private static void testReattach() {
@@ -453,6 +514,7 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState.Decision padHome = pad.onHomeReady(false, 1000L);
         check(pushes(padHome, true, FALLBACK, true) && padHome.activityMode == CURRENT,
                 "and lifts iPadOS's lock until the panel has turned SpringBoard");
+        pad.onGuestReport(false, 1200L);
         OrientationLockSyncState.Decision padSettled = pad.onOrientationSettled(1400L);
         check(pushes(padSettled, true, SETTLE, false), "then sets it facing the window's way");
         pad.onPushSent(1400L + SETTLE);
@@ -461,8 +523,10 @@ public final class OrientationLockSyncTest {
 
         OrientationLockSyncState upright = new OrientationLockSyncState(true, false);
         upright.onReattach(false, 0, 1);
-        check(pushes(upright.onHomeReady(true, 1000L), true, SETTLE, true),
+        check(pushes(upright.onHomeReady(true, 1000L), true, FALLBACK, true),
                 "an upright reattached iPad lifts the lock too: SpringBoard may face another way");
+        check(pushes(upright.onGuestReport(false, 1300L), true, SETTLE, false),
+                "and sets it once iOS confirmed the lift (no resync upright)");
         OrientationLockSyncState padOpen = new OrientationLockSyncState(true, true);
         padOpen.onReattach(true, 1, 0);
         check(!padOpen.hasPendingPush() && !padOpen.onHomeReady(false, 1000L).shouldPush,
@@ -484,6 +548,7 @@ public final class OrientationLockSyncTest {
         testColdBootPhone();
         testPadLandscapeBootWaitsForOrientation();
         testPadLandscapeBootFallback();
+        testPadSlowLift();
         testPadOtherBoots();
         testLiveAndroidToggle();
         testIosToggles();

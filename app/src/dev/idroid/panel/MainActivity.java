@@ -182,7 +182,8 @@ public final class MainActivity extends Activity {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else {
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
-                    () -> panel != null && panel.orientationSettled());
+                    () -> panel != null && panel.orientationSettled(),
+                    () -> { if (panel != null) panel.resyncOrientation(); });
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
         panel = new PanelView(this);

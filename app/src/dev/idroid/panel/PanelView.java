@@ -351,6 +351,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onOrientationResynced = r;
     }
 
+    /**
+     * Shows SpringBoard the panel's orientation again (any thread): the resync after the Home
+     * Screen appeared went while an orientation lock held it (OrientationLockSync).
+     */
+    void resyncOrientation() {
+        post(() -> {
+            PanelLink target;
+            synchronized (lock) { target = link; }
+            if (target != null) target.resyncOrientation();
+        });
+    }
+
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
         if (watch || mac) return;

@@ -14,9 +14,10 @@ package dev.idroid.panel;
  *
  * <p>iPadOS locks the orientation SpringBoard shows, so a tablet's lock is set only once
  * SpringBoard shows the panel's: it is lifted first (a lock iPadOS holds may face another way)
- * and set again once the panel has re-sent its orientation. iPadOS's own lock is put back
- * that way too when SpringBoard starts again (a respring) and for an app process that finds
- * the system running.
+ * and set again once iOS has confirmed the lift and the panel has re-sent its orientation (sent
+ * again when it went while the lock still held). iPadOS's own lock is put back that way too
+ * when SpringBoard starts again (a respring) and for an app process that finds the system
+ * running.
  *
  * <p>Kept free of Android framework dependencies so host JVM tests can verify
  * every transition directly.
@@ -37,12 +38,13 @@ final class OrientationLockSyncState {
      */
     static final long PUSH_ECHO_WINDOW_MS = 3000L;
     /**
-     * A tablet is locked this long after its lock is lifted, or, when it is not upright, after
-     * the panel has re-sent its orientation to SpringBoard (PanelView's resync after the Home
-     * Screen appears, #1360): for SpringBoard to turn to the panel's orientation.
+     * A tablet is locked this long after iOS confirmed its lock lifted, or, when it is not
+     * upright, after the panel has (then) re-sent its orientation to SpringBoard (PanelView's
+     * resync after the Home Screen appears, #1360): for SpringBoard to turn to the panel's
+     * orientation.
      */
     static final long IPAD_ORIENTATION_SETTLE_MS = 1000L;
-    /** The longest such a lock waits for that re-send. */
+    /** The longest such a lock waits for the lift's confirmation and that re-send. */
     static final long IPAD_ORIENTATION_FALLBACK_MS = 8000L;
 
     static final class Decision {
@@ -55,13 +57,24 @@ final class OrientationLockSyncState {
          * across a respring) may face another way than the panel, and would hold SpringBoard so.
          */
         final boolean unlockFirst;
+        /**
+         * Have the panel re-send its orientation now, ahead of the delayed lock: its resync
+         * went while iPadOS's lock still held SpringBoard.
+         */
+        final boolean resyncFirst;
 
         Decision(int activityMode, boolean shouldPush, boolean pushLocked, long pushDelayMs, boolean unlockFirst) {
+            this(activityMode, shouldPush, pushLocked, pushDelayMs, unlockFirst, false);
+        }
+
+        Decision(int activityMode, boolean shouldPush, boolean pushLocked, long pushDelayMs,
+                 boolean unlockFirst, boolean resyncFirst) {
             this.activityMode = activityMode;
             this.shouldPush = shouldPush;
             this.pushLocked = pushLocked;
             this.pushDelayMs = pushDelayMs;
             this.unlockFirst = unlockFirst;
+            this.resyncFirst = resyncFirst;
         }
     }
 
@@ -74,7 +87,11 @@ final class OrientationLockSyncState {
     private boolean hasPendingPush;
     private boolean pendingPushLocked;
     private boolean pushSent;
+    // A tablet lock waits for the panel's resync (awaitingOrientation) and for iOS to confirm
+    // the lift ahead of it (awaitingLift); resyncedWhileLocked: the resync came first.
     private boolean awaitingOrientation;
+    private boolean awaitingLift;
+    private boolean resyncedWhileLocked;
     // The pending lock is iPadOS's own, put back facing the panel's way (respring, reattach):
     // the window keeps its orientation meanwhile, and Android's setting stays synced.
     private boolean restoringLock;
@@ -203,11 +220,23 @@ final class OrientationLockSyncState {
             return noPush();
         }
         awaitingOrientation = false;
-        pendingPushDeadlineMs = nowMs + IPAD_ORIENTATION_SETTLE_MS + PUSH_ECHO_WINDOW_MS;
-        return new Decision(activityMode(), true, pendingPushLocked, IPAD_ORIENTATION_SETTLE_MS, false);
+        if (awaitingLift) {
+            resyncedWhileLocked = true;  // SpringBoard may not have turned: sent again after the lift
+            return noPush();
+        }
+        return lockAfterSettle(nowMs, false);
     }
 
     Decision onGuestReport(boolean guestLocked, long nowMs) {
+        if (hasPendingPush && !pushSent && awaitingLift && !guestLocked) {
+            // iOS confirms the lift ahead of a tablet lock: once SpringBoard faces the panel's
+            // way, the lock follows (with another resync when the last went while it held).
+            awaitingLift = false;
+            if (awaitingOrientation) return noPush();
+            boolean resync = resyncedWhileLocked;
+            resyncedWhileLocked = false;
+            return lockAfterSettle(nowMs, resync);
+        }
         if (hasPendingPush) {
             if (pushSent && guestLocked == pendingPushLocked) {
                 confirm();
@@ -259,7 +288,7 @@ final class OrientationLockSyncState {
     /** The pending push's command was written to iOS at `nowMs`. */
     void onPushSent(long nowMs) {
         pushSent = true;
-        awaitingOrientation = false;
+        clearWaits();
         pendingPushDeadlineMs = nowMs + PUSH_ECHO_WINDOW_MS;
     }
 
@@ -267,23 +296,35 @@ final class OrientationLockSyncState {
     void onPushFailed() {
         if (!hasPendingPush) return;
         pushSent = false;
-        awaitingOrientation = false;
+        clearWaits();
         pendingPushDeadlineMs = 0L;
     }
 
     private Decision push(long nowMs, boolean orientationSettled) {
         pushSent = false;
+        clearWaits();
         if (isPad && pendingPushLocked) {
-            // Lifted now, set once SpringBoard faces the panel's way: after the panel's resync
-            // when it is not upright (at the latest at the fallback), else after the settle time.
+            // Lifted now, set once iOS has confirmed the lift and, when the panel is not
+            // upright, the panel has re-sent its orientation; at the latest at the fallback.
+            awaitingLift = true;
             awaitingOrientation = !orientationSettled;
-            long delay = orientationSettled ? IPAD_ORIENTATION_SETTLE_MS : IPAD_ORIENTATION_FALLBACK_MS;
-            pendingPushDeadlineMs = nowMs + delay + PUSH_ECHO_WINDOW_MS;
-            return new Decision(activityMode(), true, true, delay, true);
+            pendingPushDeadlineMs = nowMs + IPAD_ORIENTATION_FALLBACK_MS + PUSH_ECHO_WINDOW_MS;
+            return new Decision(activityMode(), true, true, IPAD_ORIENTATION_FALLBACK_MS, true);
         }
-        awaitingOrientation = false;
         pendingPushDeadlineMs = nowMs + PUSH_ECHO_WINDOW_MS;
         return new Decision(activityMode(), true, pendingPushLocked, 0L, false);
+    }
+
+    /** A tablet lock whose lift and resync are done: set after the settle time. */
+    private Decision lockAfterSettle(long nowMs, boolean resyncFirst) {
+        pendingPushDeadlineMs = nowMs + IPAD_ORIENTATION_SETTLE_MS + PUSH_ECHO_WINDOW_MS;
+        return new Decision(activityMode(), true, pendingPushLocked, IPAD_ORIENTATION_SETTLE_MS, false, resyncFirst);
+    }
+
+    private void clearWaits() {
+        awaitingOrientation = false;
+        awaitingLift = false;
+        resyncedWhileLocked = false;
     }
 
     private void setPending(boolean locked) {
@@ -291,7 +332,7 @@ final class OrientationLockSyncState {
         hasPendingPush = true;
         pendingPushLocked = locked;
         pushSent = false;
-        awaitingOrientation = false;
+        clearWaits();
         restoringLock = false;
         pendingPushDeadlineMs = 0L;
     }
@@ -301,7 +342,7 @@ final class OrientationLockSyncState {
         hasPendingPush = true;
         pendingPushLocked = true;
         pushSent = false;
-        awaitingOrientation = false;
+        clearWaits();
         restoringLock = true;
         pendingPushDeadlineMs = 0L;
     }
@@ -314,7 +355,7 @@ final class OrientationLockSyncState {
     private void clearPending() {
         hasPendingPush = false;
         pushSent = false;
-        awaitingOrientation = false;
+        clearWaits();
         restoringLock = false;
         pendingPushDeadlineMs = 0L;
     }

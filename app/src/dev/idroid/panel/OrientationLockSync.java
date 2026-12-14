@@ -54,6 +54,7 @@ final class OrientationLockSync {
     private final Device device;
     private final Listener listener;
     private final BooleanSupplier orientationSettled;
+    private final Runnable resyncOrientation;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ContentObserver settingsObserver;
     private FileObserver fileObserver;
@@ -64,13 +65,15 @@ final class OrientationLockSync {
     /**
      * `orientationSettled` says whether SpringBoard has been shown the panel's orientation
      * since its Home Screen came up (PanelView.orientationSettled); onOrientationSettled is
-     * to be called when that becomes so.
+     * to be called when that becomes so. `resyncOrientation` shows it again (any thread).
      */
-    OrientationLockSync(Context context, Device device, Listener listener, BooleanSupplier orientationSettled) {
+    OrientationLockSync(Context context, Device device, Listener listener, BooleanSupplier orientationSettled,
+                        Runnable resyncOrientation) {
         this.app = context.getApplicationContext();
         this.device = device;
         this.listener = listener;
         this.orientationSettled = orientationSettled;
+        this.resyncOrientation = resyncOrientation;
     }
 
     int initialRequestedOrientation() {
@@ -287,6 +290,14 @@ final class OrientationLockSync {
                 send = started;
             }
             if (send) Installer.setOrientationLocked(app, device, false);  // its echo is not the lock's
+        }
+        if (decision.resyncFirst) {
+            boolean send;
+            synchronized (STATE_LOCK) {
+                if (!current(seq, state)) return;
+                send = started;
+            }
+            if (send) resyncOrientation.run();  // the lock follows after the settle time
         }
         if (decision.pushDelayMs > 0L) {
             synchronized (STATE_LOCK) {
