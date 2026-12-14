@@ -42,8 +42,8 @@ final class OrientationLockSyncState {
         final boolean pushLocked;
         final long pushDelayMs;
         /**
-         * Unlock iOS now, ahead of the delayed lock: a lock iOS kept from its last boot would
-         * otherwise hold SpringBoard upright while the panel turns it.
+         * Unlock iOS now, ahead of the delayed lock: a lock iOS already holds (it keeps one
+         * across a respring) would otherwise hold SpringBoard upright while the panel turns it.
          */
         final boolean unlockFirst;
 
