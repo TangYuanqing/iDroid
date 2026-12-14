@@ -269,7 +269,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         failed = false;
         status = "";
         statusDetail = "";
-        synchronized (lock) { frame = null; }
         draw();
     }
 
