@@ -11,46 +11,66 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.Log;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 
 /**
  * Synchronizes Android's MainActivity rotation lock state with iOS's SpringBoard
  * orientation lock without requesting WRITE_SETTINGS.
  */
 final class OrientationLockSync {
+    /** Told (any thread) that currentRequestedOrientation may have changed. */
     interface Listener {
-        void onRequestedOrientation(int requestedOrientation);
+        void onRequestedOrientationChanged();
     }
 
+    private static final String TAG = "iDroid";
+    /** iOS's lock, "0\n" or "1\n": idroid-installd writes it through /dev/idroid-orientation-lock. */
     private static final String FILE_NAME = "orientation-lock";
+    /** Android's setting as iOS confirmed it for the running boot (OrientationLockSyncState.syncedAndroid). */
+    private static final String SYNCED_NAME = "orientation-lock.synced";
     private static final Object STATE_LOCK = new Object();
 
     private static BootStats syncedBoot;
     private static Device syncedDevice;
     private static OrientationLockSyncState sharedState;
     private static long pushSeq;
+    private static int savedSynced = -1;  // what SYNCED_NAME holds for sharedState
 
+    /** A new system is about to boot: what the last one said goes. */
     static void forget(Context c) {
-        new File(Kernel.home(c), FILE_NAME).delete();
+        File home = Kernel.home(c);
+        new File(home, FILE_NAME).delete();
+        new File(home, SYNCED_NAME).delete();
     }
 
     private final Context app;
     private final Device device;
     private final Listener listener;
+    private final BooleanSupplier orientationSettled;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ContentObserver settingsObserver;
     private FileObserver fileObserver;
     private Runnable pendingPushTask;
+    private Runnable reconcileTask;
     private boolean started;
 
-    OrientationLockSync(Context context, Device device, Listener listener) {
+    /**
+     * `orientationSettled` says whether SpringBoard has been shown the panel's orientation
+     * since its Home Screen came up (PanelView.orientationSettled); onOrientationSettled is
+     * to be called when that becomes so.
+     */
+    OrientationLockSync(Context context, Device device, Listener listener, BooleanSupplier orientationSettled) {
         this.app = context.getApplicationContext();
         this.device = device;
         this.listener = listener;
+        this.orientationSettled = orientationSettled;
     }
 
     int initialRequestedOrientation() {
@@ -114,67 +134,98 @@ final class OrientationLockSync {
             fo = fileObserver;
             fileObserver = null;
             if (pendingPushTask != null && sharedState != null) {
-                sharedState.onPushFailed();
+                sharedState.onPushFailed();  // sent again on the next start
             }
             cancelPendingPushLocked();
+            cancelReconcileLocked();
         }
         if (so != null) app.getContentResolver().unregisterContentObserver(so);
         if (fo != null) fo.stopWatching();
     }
 
+    /** After Kernel.boot: `fresh` when this process booted a new system just now. */
     void onBootObserved(BootStats boot, boolean fresh) {
         boolean androidLocked = readAndroidLocked();
         int guestReport = fresh ? -1 : readGuestFile();
+        boolean settled = orientationSettled.getAsBoolean();
         long now = SystemClock.uptimeMillis();
         OrientationLockSyncState state;
         OrientationLockSyncState.Decision decision;
         long seq;
         synchronized (STATE_LOCK) {
-            if (fresh || sharedState == null || syncedBoot != boot || syncedDevice != device) {
+            if (!fresh && sharedState != null && syncedBoot == boot && syncedDevice == device) {
+                state = sharedState;
+                decision = state.onResumeRunning(androidLocked, guestReport, settled, now);
+            } else {
                 cancelPendingPushLocked();
-                sharedState = new OrientationLockSyncState(device == Device.PAD, androidLocked);
+                cancelReconcileLocked();
+                state = new OrientationLockSyncState(device == Device.PAD, androidLocked);
+                if (fresh) {
+                    savedSynced = -1;  // Kernel.boot removed the record (forget)
+                    decision = state.onFreshBoot(androidLocked);
+                } else {
+                    // A system that an earlier app process booted (or this one, before this
+                    // activity watched it): keep what iOS chose unless Android changed since.
+                    savedSynced = readSynced();
+                    decision = state.onReattach(androidLocked, savedSynced, guestReport);
+                }
+                sharedState = state;
                 syncedBoot = boot;
                 syncedDevice = device;
-                decision = sharedState.onFreshBoot(androidLocked);
-            } else {
-                decision = sharedState.onResumeRunning(androidLocked, guestReport, now);
             }
-            state = sharedState;
-            seq = decision.shouldPush ? ++pushSeq : pushSeq;
+            seq = settleLocked(state, decision, now);
         }
         applyDecision(state, decision, seq);
     }
 
-    void onHomeReady(boolean isLandscape) {
+    void onHomeReady() {
+        boolean settled = orientationSettled.getAsBoolean();
         long now = SystemClock.uptimeMillis();
         OrientationLockSyncState state;
         OrientationLockSyncState.Decision decision;
         long seq;
         synchronized (STATE_LOCK) {
             if (sharedState == null || syncedDevice != device) {
+                cancelPendingPushLocked();
+                cancelReconcileLocked();
                 sharedState = new OrientationLockSyncState(device == Device.PAD, readAndroidLocked());
                 syncedDevice = device;
+                savedSynced = -1;
             }
-            cancelPendingPushLocked();
             state = sharedState;
-            decision = state.onHomeReady(isLandscape, now);
-            seq = decision.shouldPush ? ++pushSeq : pushSeq;
+            decision = state.onHomeReady(settled, now);
+            seq = settleLocked(state, decision, now);
         }
         applyDecision(state, decision, seq);
     }
 
-    private void onAndroidSettingChanged() {
-        boolean androidLocked = readAndroidLocked();
+    /** The panel has re-sent its orientation to SpringBoard (main thread). */
+    void onOrientationSettled() {
         long now = SystemClock.uptimeMillis();
         OrientationLockSyncState state;
         OrientationLockSyncState.Decision decision;
         long seq;
         synchronized (STATE_LOCK) {
             if (!started || sharedState == null || syncedDevice != device) return;
-            cancelPendingPushLocked();
             state = sharedState;
-            decision = state.onAndroidChanged(androidLocked, now);
-            seq = decision.shouldPush ? ++pushSeq : pushSeq;
+            decision = state.onOrientationSettled(now);
+            seq = settleLocked(state, decision, now);
+        }
+        applyDecision(state, decision, seq);
+    }
+
+    private void onAndroidSettingChanged() {
+        boolean androidLocked = readAndroidLocked();
+        boolean settled = orientationSettled.getAsBoolean();
+        long now = SystemClock.uptimeMillis();
+        OrientationLockSyncState state;
+        OrientationLockSyncState.Decision decision;
+        long seq;
+        synchronized (STATE_LOCK) {
+            if (!started || sharedState == null || syncedDevice != device) return;
+            state = sharedState;
+            decision = state.onAndroidChanged(androidLocked, settled, now);
+            seq = settleLocked(state, decision, now);
         }
         applyDecision(state, decision, seq);
     }
@@ -189,24 +240,62 @@ final class OrientationLockSync {
         synchronized (STATE_LOCK) {
             if (!started || sharedState == null || syncedDevice != device) return;
             state = sharedState;
-            boolean hadPending = state.hasPendingPush();
             decision = state.onGuestReport(guestReport == 1, now);
-            if (hadPending && !state.hasPendingPush()) {
-                cancelPendingPushLocked();
-            }
-            seq = pushSeq;
+            seq = settleLocked(state, decision, now);
         }
         applyDecision(state, decision, seq);
+    }
+
+    /** The echo window of a push ended: whatever iOS last said, without waiting for another report. */
+    private void reconcile(OrientationLockSyncState state, Runnable task) {
+        int guestReport = readGuestFile();
+        long now = SystemClock.uptimeMillis();
+        OrientationLockSyncState.Decision decision;
+        long seq;
+        synchronized (STATE_LOCK) {
+            if (reconcileTask != task) return;
+            reconcileTask = null;
+            if (!started || sharedState != state) return;
+            decision = state.onEchoWindowExpired(guestReport, now);
+            seq = settleLocked(state, decision, now);
+        }
+        applyDecision(state, decision, seq);
+    }
+
+    /**
+     * After a transition: a new command replaces the one waiting, none waits once nothing is
+     * pending, the echo window's end is watched, and a confirmed setting is recorded. Returns
+     * the sequence number the decision's push belongs to.
+     */
+    private long settleLocked(OrientationLockSyncState state, OrientationLockSyncState.Decision decision, long now) {
+        if (decision.shouldPush || !state.hasPendingPush()) cancelPendingPushLocked();
+        scheduleReconcileLocked(state);
+        int synced = state.syncedAndroid();
+        if (synced != -1 && synced != savedSynced && writeSynced(synced)) savedSynced = synced;
+        return pushSeq;
     }
 
     private void applyDecision(OrientationLockSyncState state,
                                OrientationLockSyncState.Decision decision,
                                long seq) {
-        listener.onRequestedOrientation(toRequestedOrientation(decision.activityMode));
+        listener.onRequestedOrientationChanged();
         if (!decision.shouldPush) return;
+        if (decision.unlockFirst) {
+            boolean send;
+            synchronized (STATE_LOCK) {
+                if (!current(seq, state)) return;
+                send = started;
+            }
+            if (send) Installer.setOrientationLocked(app, device, false);  // its echo is not the lock's
+        }
         if (decision.pushDelayMs > 0L) {
             synchronized (STATE_LOCK) {
-                if (!started || seq != pushSeq || sharedState != state) return;
+                if (!current(seq, state)) return;
+                if (!started) {
+                    state.onPushFailed();
+                    scheduleReconcileLocked(state);
+                    return;
+                }
                 pendingPushTask = () -> sendPush(seq, state, decision.pushLocked);
                 mainHandler.postDelayed(pendingPushTask, decision.pushDelayMs);
             }
@@ -217,19 +306,29 @@ final class OrientationLockSync {
 
     private void sendPush(long seq, OrientationLockSyncState state, boolean locked) {
         synchronized (STATE_LOCK) {
+            if (!current(seq, state) || !state.hasPendingPush()) return;
             pendingPushTask = null;
-            if (!started || seq != pushSeq || sharedState != state || !state.hasPendingPush()) {
+            if (!started) {
+                state.onPushFailed();
+                scheduleReconcileLocked(state);
                 return;
             }
+            state.onPushSent(SystemClock.uptimeMillis());  // before the write: the echo may come at once
+            scheduleReconcileLocked(state);
         }
         boolean ok = Installer.setOrientationLocked(app, device, locked);
         if (!ok) {
             synchronized (STATE_LOCK) {
-                if (seq == pushSeq && sharedState == state) {
+                if (current(seq, state)) {
                     state.onPushFailed();
+                    scheduleReconcileLocked(state);
                 }
             }
         }
+    }
+
+    private static boolean current(long seq, OrientationLockSyncState state) {
+        return seq == pushSeq && sharedState == state;
     }
 
     private void cancelPendingPushLocked() {
@@ -240,12 +339,55 @@ final class OrientationLockSync {
         }
     }
 
+    private void scheduleReconcileLocked(OrientationLockSyncState state) {
+        cancelReconcileLocked();
+        long deadline = state.pendingDeadlineMs();
+        if (!started || deadline == 0L) return;
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                reconcile(state, this);
+            }
+        };
+        reconcileTask = task;
+        mainHandler.postAtTime(task, deadline);  // uptimeMillis, as the deadline
+    }
+
+    private void cancelReconcileLocked() {
+        if (reconcileTask != null) {
+            mainHandler.removeCallbacks(reconcileTask);
+            reconcileTask = null;
+        }
+    }
+
     private boolean readAndroidLocked() {
         return Settings.System.getInt(app.getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 0) == 0;
     }
 
     private int readGuestFile() {
-        File f = new File(device.home(app), FILE_NAME);
+        return readFlag(new File(device.home(app), FILE_NAME));
+    }
+
+    private int readSynced() {
+        return readFlag(new File(device.home(app), SYNCED_NAME));
+    }
+
+    private boolean writeSynced(int synced) {
+        File dir = device.home(app);
+        File part = new File(dir, SYNCED_NAME + ".part");
+        try (FileOutputStream out = new FileOutputStream(part)) {
+            out.write((synced + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "orientation lock record", e);
+            return false;
+        }
+        if (part.renameTo(new File(dir, SYNCED_NAME))) return true;
+        Log.w(TAG, "orientation lock record: rename failed");
+        part.delete();
+        return false;
+    }
+
+    private static int readFlag(File f) {
         if (!f.isFile()) return -1;
         byte[] buf = new byte[32];
         int total = 0;

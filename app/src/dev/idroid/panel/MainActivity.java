@@ -181,18 +181,18 @@ public final class MainActivity extends Activity {
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else {
-            orientationLock = new OrientationLockSync(this, device, this::applyRequestedOrientation);
+            orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
+                    () -> panel != null && panel.orientationSettled());
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
         panel = new PanelView(this);
+        if (orientationLock != null) panel.onOrientationResynced(orientationLock::onOrientationSettled);
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
-                if (orientationLock != null && panel != null) {
-                    orientationLock.onHomeReady(panel.isLandscape());
-                }
+                if (orientationLock != null) orientationLock.onHomeReady();
             });
         }
         if (watch) setContentView(withWatchCase(panel));
@@ -568,11 +568,16 @@ public final class MainActivity extends Activity {
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 
-    private void applyRequestedOrientation(int orientation) {
+    /** The window's orientation from what the orientation lock is now (any thread). */
+    private void syncRequestedOrientation() {
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            runOnUiThread(() -> applyRequestedOrientation(orientation));
+            runOnUiThread(this::syncRequestedOrientation);
             return;
         }
+        if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
+    }
+
+    private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;

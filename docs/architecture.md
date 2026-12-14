@@ -181,7 +181,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   iOS's ring/silent switch (silent or vibrate is silent), Android's auto-rotate lock and
   iOS's Control Center orientation lock stay synchronized through `idroid-installd`
   (`/dev/idroid-orientation-lock` and `AXSpringBoardServer`, updating only the app window's
-  orientation without `WRITE_SETTINGS`), and with no lock screen the side
+  orientation without `WRITE_SETTINGS`; a tablet that is not upright is unlocked first and
+  locked only once the panel has re-sent its orientation), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
   starts at an edge.

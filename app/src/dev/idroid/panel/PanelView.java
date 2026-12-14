@@ -161,6 +161,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             } else if (fresh) {
                 orientationSynced = false;
                 orientationSyncedBoot = null;
+                orientationResyncPosted = false;
                 readyStamp = 0;
                 resetOrientation = true;
             }
@@ -231,12 +232,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
     private boolean orientationSynced; // guarded by lock; resynced orientation once Home Screen appeared
     private static volatile BootStats orientationSyncedBoot;  // boot whose first Home Screen resync ran
+    private boolean orientationResyncPosted;  // guarded by lock; orientationResync is yet to run
+    private volatile Runnable onOrientationResynced;  // told on the main thread after orientationResync
     private long readyStamp;           // guarded by lock; last observed home-ready lastModified()
     private final Runnable orientationResync = () -> {
+        synchronized (lock) { orientationResyncPosted = false; }
         updateQuarterTurns(getWidth(), getHeight());
         PanelLink target;
         synchronized (lock) { target = link; }
         if (target != null) target.resyncOrientation();
+        Runnable told = onOrientationResynced;
+        if (told != null) told.run();
     };
     private final Runnable pendingRotationLayout = () -> {
         int w = getWidth(), h = getHeight();
@@ -331,9 +337,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onConnection(link, false);
     }
 
-    /** Whether the guest panel is currently displayed in landscape (quarterTurns 1 or 3). */
-    boolean isLandscape() {
-        synchronized (lock) { return (quarterTurns & 1) != 0; }
+    /**
+     * Whether SpringBoard has been shown the panel's orientation since its Home Screen came up.
+     * It starts upright; any other orientation takes the re-send after the Home Screen
+     * appears (orientationResync), which a lock must not come before. Any thread.
+     */
+    boolean orientationSettled() {
+        synchronized (lock) { return quarterTurns == 0 || (orientationSynced && !orientationResyncPosted); }
+    }
+
+    /** Told (on the main thread) each time the panel has re-sent its orientation to SpringBoard. */
+    void onOrientationResynced(Runnable r) {
+        onOrientationResynced = r;
     }
 
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
@@ -798,6 +813,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 alpha = shown(SystemClock.uptimeMillis());
                 if (!failed && alpha > 0f && !orientationSynced) {
                     orientationSynced = true;
+                    orientationResyncPosted = true;
                     if (stats != null) orientationSyncedBoot = stats;
                     triggerOrientationResync = true;
                 }
@@ -1280,6 +1296,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 // portrait until it sees an orientation transition, so re-pulse the
                 // tablet's current orientation only when the marker was actually replaced.
                 respringResync = true;
+                orientationResyncPosted = true;
             }
             if (!isReady) {
                 orientationSynced = false;
