@@ -25,7 +25,8 @@ final class OrientationLockSyncState {
     /** iPadOS locked the orientation it shows: the window keeps its current one (LOCKED). */
     static final int MODE_LOCKED_CURRENT = 3;
 
-    static final long PUSH_ECHO_WINDOW_MS = 1500L;
+    /** idroid-installd answers a command from a helper process it starts for it, in well under this. */
+    static final long PUSH_ECHO_WINDOW_MS = 3000L;
     /**
      * A tablet that is not upright is locked only once the panel has re-sent its orientation
      * to SpringBoard (PanelView's resync after the Home Screen appears, #1360), and this long

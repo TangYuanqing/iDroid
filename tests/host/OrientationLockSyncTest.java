@@ -219,7 +219,7 @@ public final class OrientationLockSyncTest {
     private static void testEchoWindow() {
         OrientationLockSyncState s = synced(false, false, 100L);
 
-        // Push lock at t=200 (deadline = 200 + 1500 = 1700).
+        // Push lock at t=200 (deadline = 200 + ECHO).
         s.onAndroidChanged(true, true, 200L);
         s.onPushSent(200L);
         OrientationLockSyncState.Decision stale = s.onGuestReport(false, 500L);
@@ -236,7 +236,7 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState r = synced(false, false, 100L);
         r.onAndroidChanged(true, true, 1000L);
         r.onPushSent(1000L);
-        OrientationLockSyncState.Decision expired = r.onGuestReport(false, 2600L);
+        OrientationLockSyncState.Decision expired = r.onGuestReport(false, 1000L + ECHO + 100L);
         check(!r.hasPendingPush() && expired.activityMode == OVERRIDE,
                 "guest report after expired push deadline clears pending and adopts guest state");
     }

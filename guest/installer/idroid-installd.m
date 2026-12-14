@@ -24,15 +24,22 @@
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
 // to end its boot animation. The app removes the file before it boots iOS.
+//
+// And it keeps iOS's orientation lock in step with Android's auto-rotate (OrientationLockSync.java):
+// it reports the lock to /dev/idroid-orientation-lock and sets it on the app's 'R' and 'r'.
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#include <crt_externs.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <notify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "adhoc_sign.h"
@@ -94,6 +101,55 @@ static dispatch_queue_t orientationLockQueue(void) {
 static BOOL gSpringBoardReady = NO;
 static int gLastOrientationLock = -1;
 
+// SpringBoard's accessibility server holds the orientation lock. Its client keeps the
+// connection it first made: once SpringBoard has started again (a respring), it answers
+// "unlocked" whatever the lock is, and what it is told goes nowhere. So each question and
+// command runs in a process of its own (this program with kOrientationHelper), which
+// connects afresh.
+static const char kSelf[] = "/usr/libexec/idroid-installd";
+static const char kOrientationHelper[] = "--orientation-lock";
+
+// The helper: `what` is "query", "lock" or "unlock". Exits 1 locked, 0 unlocked, 2 no answer.
+static int orientationLockHelper(const char *what) {
+  IDroidAXServer *server = axSpringBoardServer();
+  if (![server respondsToSelector:@selector(isOrientationLocked)]) return 2;
+  if (strcmp(what, "query") != 0) {
+    BOOL want = strcmp(what, "lock") == 0;
+    if (![server respondsToSelector:@selector(setOrientationLocked:)]) return 2;
+    if ([server isOrientationLocked] != want) {
+      [server setOrientationLocked:want];
+      // SpringBoard takes it in its own time: the answer is to be the state after it.
+      for (int i = 0; i < 20 && [server isOrientationLocked] != want; ++i) usleep(50000);
+    }
+  }
+  return [server isOrientationLocked] ? 1 : 0;
+}
+
+// Runs the helper: 1 locked, 0 unlocked, -1 no answer (killed after 5 s).
+static int runOrientationHelper(const char *what) {
+  char *argv[] = {(char *)kSelf, (char *)kOrientationHelper, (char *)what, NULL};
+  pid_t pid;
+  int err = posix_spawn(&pid, kSelf, NULL, NULL, argv, *_NSGetEnviron());
+  if (err != 0) {
+    NSLog(@"orientation-lock helper: %s", strerror(err));
+    return -1;
+  }
+  int status = 0;
+  for (int waited = 0;; waited += 20) {
+    pid_t r = waitpid(pid, &status, WNOHANG);
+    if (r == pid) break;
+    if (r < 0 && errno != EINTR) return -1;
+    if (waited >= 5000) {
+      kill(pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      NSLog(@"orientation-lock helper: no answer");
+      return -1;
+    }
+    usleep(20000);
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) <= 1 ? WEXITSTATUS(status) : -1;
+}
+
 static void reportOrientationLock(BOOL locked) {
   int fd = open("/dev/idroid-orientation-lock", O_WRONLY | O_CLOEXEC);
   if (fd < 0) {
@@ -111,13 +167,10 @@ static void reportOrientationLock(BOOL locked) {
   gLastOrientationLock = locked ? 1 : 0;
 }
 
-static void publishOrientationLock(BOOL force, BOOL fallbackLocked) {
+static void publishOrientationLock(BOOL force) {
   if (!gSpringBoardReady) return;
-  IDroidAXServer *server = axSpringBoardServer();
-  BOOL locked = [server respondsToSelector:@selector(isOrientationLocked)]
-      ? [server isOrientationLocked]
-      : fallbackLocked;
-  if (force || gLastOrientationLock != (locked ? 1 : 0)) reportOrientationLock(locked);
+  int locked = runOrientationHelper("query");
+  if (locked >= 0 && (force || gLastOrientationLock != locked)) reportOrientationLock(locked == 1);
 }
 
 static void watchOrientationLock(void) {
@@ -125,14 +178,13 @@ static void watchOrientationLock(void) {
   dispatch_async(q, ^{
     if (access(kHomeReady, F_OK) == 0) {
       gSpringBoardReady = YES;
-      publishOrientationLock(YES, NO);
+      publishOrientationLock(YES);
     }
   });
   static int token;
   notify_register_dispatch("com.apple.backboardd.orientationlock", &token, q, ^(int t) {
-    uint64_t state = 0;
-    notify_get_state(t, &state);
-    publishOrientationLock(NO, state != 0);
+    (void)t;
+    publishOrientationLock(NO);
   });
 }
 
@@ -155,7 +207,7 @@ static void watchHome(void) {
       NSLog(@"the Home Screen is up");
       dispatch_async(orientationLockQueue(), ^{
         gSpringBoardReady = YES;
-        publishOrientationLock(YES, NO);
+        publishOrientationLock(YES);  // a new SpringBoard: what it has now
       });
     }
   });
@@ -549,17 +601,11 @@ static void scan(void) {
 static void runAction(char command) {
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'R' || command == 'r') {
-    BOOL want = (command == 'R');
+    const char *what = command == 'R' ? "lock" : "unlock";
     dispatch_async(orientationLockQueue(), ^{
-      IDroidAXServer *server = axSpringBoardServer();
-      if (!server || ![server respondsToSelector:@selector(setOrientationLocked:)]) return;
-      BOOL known = [server respondsToSelector:@selector(isOrientationLocked)];
-      if (!known || [server isOrientationLocked] != want) {
-        [server setOrientationLocked:want];
-      } else {
-        // Already in the requested state: still publish so Android clears pending sync.
-        reportOrientationLock(want);
-      }
+      // The state after the command, changed or not: Android waits for it.
+      int locked = runOrientationHelper(what);
+      if (locked >= 0) reportOrientationLock(locked == 1);
     });
     return;
   }
@@ -637,7 +683,10 @@ static void watchControls(void) {
   });
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
+    @autoreleasepool { return orientationLockHelper(argv[2]); }
+  }
   @autoreleasepool {
     watchControls();
     watchOrientationLock();
