@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -96,11 +95,8 @@ final class Kernel {
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
-            // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
-            PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
-                        power != null && power.isPowerSaveMode()).effective(extra);
+                display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
@@ -315,7 +311,8 @@ final class Kernel {
      * it, and what is left of a download or an install, so that the device has no firmware
      * again. The device's settings and logs stay. A system that runs is powered off first.
      * All of it is moved aside under boot's lock, so a boot asked for meanwhile finds no
-     * firmware; finishDeleting then frees the storage. Returns whether all of it moved.
+     * firmware; finishDeleting then frees the storage. Returns whether all of it moved. Run
+     * between the IPA worker's tasks (Installer.between), which leave a deleted system alone.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
         if (d == Device.current(c)) switchTo(c, d);
@@ -411,6 +408,11 @@ final class Kernel {
     /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
     private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
 
+    // watchEnd may already have consumed ikernel.reboot when ExitReport runs.
+    static boolean expectedExit(int status) {
+        return status == 0 || status == HALT_STATUS || status == RESTART_STATUS;
+    }
+
     /**
      * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
      * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
@@ -458,6 +460,7 @@ final class Kernel {
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
         BackgroundService.stop();
+        WifiLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
@@ -466,6 +469,17 @@ final class Kernel {
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();
+    }
+
+    /**
+     * Settings' "Shut down all instances": ends every running iDroid process, including
+     * guests left by an earlier boot, the GPU host and its helpers, and stops the background
+     * service. The caller then removes the app's tasks and ends this process, so Android can
+     * reclaim all of iDroid's memory.
+     */
+    static synchronized void shutdownAll() {
+        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        shutdown();
     }
 
     /**
