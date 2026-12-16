@@ -569,6 +569,9 @@ was itself such a split draw: the in-pass barrier orders it as it orders the
 split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
 the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
 line in the GPU host's log counts them.
+An eligible draw with nothing to split, such as a strip of one instance, restarts
+only after an ordinary draw in the same rendering instance: on the Adreno 750 the
+in-pass barrier alone does not always show it what that draw wrote.
 The workaround skips draws with visibility results and non-indexed draws whose
 vertex shader reads draw bases. Instances stay together where the vertex shader
 reads draw bases or a vertex buffer steps by other than one instance.

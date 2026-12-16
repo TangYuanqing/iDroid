@@ -52,3 +52,4 @@ Runtime-share-barriers-and-merge-adjacent-same-value.patch
 Trace-coherence-range-amplification-behind-a-diagnos.patch
 Runtime-order-in-place-reads-after-unflagged-draws.patch
 Without-rasterization-order-a-fetching-draw-s-instan.patch
+Without-rasterization-order-a-whole-fetching-draw-re.patch
