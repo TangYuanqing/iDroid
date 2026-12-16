@@ -572,9 +572,11 @@ line in the GPU host's log counts them.
 An eligible draw with nothing to split, such as a strip of one instance, restarts
 only after an ordinary draw in the same rendering instance: on the Adreno 750 the
 in-pass barrier alone does not always show it what that draw wrote.
-The workaround skips draws with visibility results and non-indexed draws whose
-vertex shader reads draw bases. Instances stay together where the vertex shader
-reads draw bases or a vertex buffer steps by other than one instance.
+Draws with visibility results are excluded from both splitting and this restart
+workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
+but it can still restart the render pass after an ordinary draw if it meets the
+conditions above. Instances stay together where the vertex shader reads draw
+bases or a vertex buffer steps by other than one instance.
 
 ## Two-plane textures and buffer copies
 
