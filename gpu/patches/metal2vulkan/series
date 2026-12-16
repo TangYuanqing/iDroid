@@ -45,3 +45,4 @@ Refresh-the-runtime-fingerprint-API-and-shader-table.patch
 Lower-threadgroup-global-addresses-on-phi-edges.patch
 Runtime-align-narrowed-renderArea-to-at-least-64x32.patch
 Without-rasterization-order-a-fetching-draw-s-instan.patch
+Without-rasterization-order-a-whole-fetching-draw-re.patch
