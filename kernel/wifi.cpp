@@ -126,6 +126,10 @@ struct A80211Req {
 };
 static_assert(sizeof(A80211Req) == 40);
 
+struct A80211Power {
+  uint32_t version, num_radios, state[4];
+};
+
 struct A80211Channel {
   uint32_t version;
   uint32_t channel;
@@ -154,6 +158,7 @@ struct Shared {
   std::atomic<uint32_t> event_seq{0};
   bool enabled = false;
   bool has_report = false;
+  bool guest_disabled = false;  // A per-boot veto, never a request to power Android's radio.
   Report report{};
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
@@ -223,6 +228,13 @@ Report default_fallback_report() {
   return r;
 }
 
+// Always retain the latest Android snapshot for re-enable, including while wifid
+// has the virtual radio off. Apply the same policy to the pre-report fallback.
+Report current_locked() {
+  if (g_shared->guest_disabled) return {};
+  return g_shared->has_report ? g_shared->report : default_fallback_report();
+}
+
 void push_shared_event_locked(uint32_t kev_class, uint32_t kev_subclass, uint32_t code,
                               const void* payload, uint32_t payload_len) {
   uint32_t seq = g_shared->event_seq.load(std::memory_order_relaxed) + 1;
@@ -282,6 +294,33 @@ void push_inet_event_locked(uint32_t code, uint32_t addr, uint32_t mask) {
   d.broadcast = addr | ~m;
   d.dst = 0;
   push_shared_event_locked(kKevClassNetwork, kKevSubclassInet, code, &d, sizeof d);
+}
+
+// A guest switch and a host handover change the same visible association.
+// en0 also carries the effective Android route (including cellular or a VPN).
+bool publish_link_locked(const Report& prev, const Report& next, uint32_t old_addr, uint32_t addr) {
+  const bool was_assoc = prev.powered && prev.associated;
+  const bool assoc = next.powered && next.associated;
+  const bool link_changed = was_assoc != assoc ||
+      (assoc && (prev.ssid_len != next.ssid_len ||
+                 memcmp(prev.ssid, next.ssid, std::min<uint32_t>(next.ssid_len, 32)) ||
+                 memcmp(prev.bssid, next.bssid, 6) || prev.security != next.security));
+  if (link_changed) {
+    LinkChangedData lc{};
+    lc.down = assoc ? 0 : 1;
+    lc.rssi = std::clamp(next.rssi, -100, -20);
+    lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
+    lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
+    push_80211_event_locked(kEvtSsidChanged);
+    push_80211_event_locked(kEvtBssidChanged);
+    if (assoc) push_assoc_done_locked(1);
+    push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
+  }
+  const bool was_up = was_assoc || old_addr != 0;
+  const bool up = assoc || addr != 0;
+  if (was_up != up || (link_changed && assoc))
+    push_dl_event_locked(up ? kKevDlLinkOn : kKevDlLinkOff);
+  return link_changed || was_up != up;
 }
 
 void deliver_event_to_local_sockets(const SharedEvent& ev) {
@@ -447,7 +486,7 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       return Sys::ok();
     }
     case 19: {  // POWER
-      struct { uint32_t version, num_radios, state[4]; } ans = {1, 1, {r.powered ? 1u : 0u, 0, 0, 0}};
+      A80211Power ans = {1, 1, {r.powered ? 1u : 0u}};
       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
@@ -666,10 +705,35 @@ Sys handle_set_a80211(const A80211Req& req) {
       }
       return Sys::ok();
     }
-    case 19:  // POWER
-      // Android owns the radio. Only report() can observe a power change.
-      // Echoing the request as POWER_CHANGED makes wifid reassert power in a loop.
+    case 19: {  // POWER
+      // Settings supplies the same payload as GET, with req_val zero even for ON.
+      // Only a request with no payload uses the scalar form.
+      uint32_t state = req.req_val;
+      if (req.req_data || req.req_len) {
+        A80211Power power{};
+        const size_t bytes = std::min<size_t>(req.req_len, sizeof power);
+        constexpr size_t header = offsetof(A80211Power, state);
+        if (bytes < header + sizeof(uint32_t)) return Sys::fail(d::EINVAL_);
+        if (!trap::copy_in(&power, req.req_data, bytes)) return Sys::fail(d::EFAULT_);
+        if (!power.num_radios || power.num_radios > (bytes - header) / sizeof(uint32_t))
+          return Sys::fail(d::EINVAL_);
+        state = power.state[0];
+      }
+      if (state > 1) return Sys::fail(d::EINVAL_);
+      bool notify;
+      {
+        shm::Hold hold(g_shared->lock);
+        const bool disabled = state == 0;
+        if (g_shared->guest_disabled == disabled) return Sys::ok();
+        const Report prev = current_locked();
+        g_shared->guest_disabled = disabled;
+        const uint32_t addr = g_shared->effective_ipv4_addr;
+        // Don't echo POWER_CHANGED: wifid would reassert power in a loop.
+        notify = publish_link_locked(prev, current_locked(), addr, addr);
+      }
+      if (notify) shm::futex_wake_all(&g_shared->event_seq);
       return Sys::ok();
+    }
     case 20: {  // ASSOCIATE: report current host state
       Report r{};
       current(&r);
@@ -683,6 +747,7 @@ Sys handle_set_a80211(const A80211Req& req) {
         lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
         {
           shm::Hold hold(g_shared->lock);
+          if (g_shared->guest_disabled) return Sys::ok();  // Off during the route lookup.
           g_shared->effective_ipv4_addr = eff_addr;
           g_shared->effective_ipv4_mask = eff_mask;
           push_assoc_done_locked(1);
@@ -738,7 +803,7 @@ void report(const Report& r) {
   {
     shm::Hold hold(g_shared->lock);
     first = !g_shared->has_report;
-    Report prev = g_shared->report;
+    const Report prev = current_locked();
     uint32_t prev_eff_addr = g_shared->effective_ipv4_addr;
     uint32_t prev_eff_mask = g_shared->effective_ipv4_mask;
     g_shared->report = r;
@@ -748,35 +813,12 @@ void report(const Report& r) {
     g_shared->generation.fetch_add(1, std::memory_order_release);
 
     if (!first) {
-      bool prev_assoc = prev.powered && prev.associated;
-      bool now_assoc = r.powered && r.associated;
-      if (prev.powered != r.powered) {
+      const Report next = current_locked();
+      if (prev.powered != next.powered) {
         push_80211_event_locked(kEvtPowerChanged);
         notify_events = true;
       }
-      bool link_changed = (prev_assoc != now_assoc) ||
-                          (prev.ssid_len != r.ssid_len) ||
-                          (memcmp(prev.ssid, r.ssid, std::min<uint32_t>(r.ssid_len, 32)) != 0) ||
-                          (memcmp(prev.bssid, r.bssid, 6) != 0) ||
-                          (prev.security != r.security);
-      if (link_changed) {
-        LinkChangedData lc{};
-        lc.down = now_assoc ? 0 : 1;
-        lc.rssi = std::clamp(r.rssi, -100, -20);
-        lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
-        lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
-        push_80211_event_locked(kEvtSsidChanged);
-        push_80211_event_locked(kEvtBssidChanged);
-        if (now_assoc) push_assoc_done_locked(1);
-        push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
-        notify_events = true;
-      }
-      const bool prev_dl_up = prev_assoc || prev_eff_addr != 0;
-      const bool now_dl_up = now_assoc || eff_addr != 0;
-      if (prev_dl_up != now_dl_up || (link_changed && now_assoc)) {
-        push_dl_event_locked(now_dl_up ? kKevDlLinkOn : kKevDlLinkOff);
-        notify_events = true;
-      }
+      notify_events |= publish_link_locked(prev, next, prev_eff_addr, eff_addr);
       if (prev_eff_addr != eff_addr || prev_eff_mask != eff_mask) {
         if (prev_eff_addr) push_inet_event_locked(kKevInetAddrDeleted, prev_eff_addr, prev_eff_mask);
         if (eff_addr) push_inet_event_locked(kKevInetNewAddr, eff_addr, eff_mask);
@@ -799,12 +841,10 @@ void report(const Report& r) {
 void current(Report* out) {
   if (g_shared) {
     shm::Hold hold(g_shared->lock);
-    if (g_shared->has_report) {
-      *out = g_shared->report;
-      return;
-    }
+    *out = current_locked();
+  } else {
+    *out = default_fallback_report();
   }
-  *out = default_fallback_report();
 }
 
 bool powered() {

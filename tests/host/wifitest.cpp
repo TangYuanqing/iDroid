@@ -8,6 +8,7 @@
 // 3. PF_SYSTEM SYSPROTO_EVENT delivery: host power transitions, 0x21c-byte ASSOC_DONE,
 //    data-link "en" unit 0, effective en0 IPv4 transitions (VPN/handover), and Wi-Fi
 //    loss with cellular active.
+// 4. Guest POWER writes, including early boot, host refresh and event delivery.
 #include <arpa/inet.h>
 #include <poll.h>
 #include <pthread.h>
@@ -76,6 +77,12 @@ static std::atomic<uint32_t> g_mock_en0_addr{0};
 static std::atomic<uint32_t> g_mock_en0_mask{0};
 
 namespace trap {
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<void*>(src), n);
+  return true;
+}
+
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
   uint32_t a = g_mock_en0_addr.load(std::memory_order_acquire);
   uint32_t m = g_mock_en0_mask.load(std::memory_order_acquire);
@@ -168,12 +175,13 @@ trap::Sys a80211_get(uint32_t type, void* buf, uint32_t len, int32_t* out_val = 
   return res;
 }
 
-trap::Sys a80211_set(uint32_t type, void* buf, uint32_t len) {
+trap::Sys a80211_set(uint32_t type, void* buf, uint32_t len, int32_t val = 0) {
   auto* req = reinterpret_cast<A80211Req*>(g_guest_mem);
   uint8_t* gbuf = g_guest_mem + 256;
   memset(req, 0, sizeof *req);
   memcpy(req->ifname, "en0", 4);
   req->req_type = type;
+  req->req_val = val;
   req->req_len = len;
   req->req_data = buf ? reinterpret_cast<uint64_t>(gbuf) : 0;
   if (buf && len) memcpy(gbuf, buf, len);
@@ -243,6 +251,20 @@ bool send_framed_report(int fd, const wifi::Report& r) {
   return send(fd, pkt, sizeof pkt, 0) == static_cast<ssize_t>(sizeof pkt);
 }
 
+void test_early_power() {
+  // A late Android connection must not make the startup fallback override an off request.
+  uint32_t power[6] = {1, 1, 0};
+  check(!a80211_set(19, power, sizeof power).err && !wifi::powered(),
+        "POWER off before the first report");
+  power[2] = 1;
+  check(a80211_set(19, power, 8).err == darwin::EINVAL_ &&
+            a80211_set(19, nullptr, sizeof power).err == darwin::EFAULT_ && !wifi::powered(),
+        "truncated or unreadable POWER does not change the switch");
+  power[1] = 5;
+  check(a80211_set(19, power, sizeof power).err == darwin::EINVAL_ && !wifi::powered(),
+        "POWER count must fit the payload");
+}
+
 void test_socket_and_security() {
   int pair[2];
   check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0,
@@ -268,6 +290,8 @@ void test_socket_and_security() {
   close(pair[1]);
   reader.join();
 
+  check(!wifi::powered() && !wifi::associated(), "first report respects early POWER off");
+  check(!a80211_set(19, nullptr, 0, 1).err && wifi::powered(), "scalar POWER on");
   wifi::Report cur{};
   wifi::current(&cur);
   check(cur.rssi == -42 && cur.security == wifi::kSecWpa2Psk,
@@ -369,6 +393,73 @@ void test_socket_and_security() {
         "SCAN_RESULT returns EIO after first entry");
 }
 
+void test_guest_power(int fd_80211, int fd_dl) {
+  // Use SCAN_DONE as a fence in the same event ring. Count the transitions before it:
+  // #2455: a POWER_CHANGED echo would prompt wifid to reassert power indefinitely.
+  auto expect_link = [&](bool up) {
+    check(!a80211_set(10, nullptr, 0).err, "queue SCAN_DONE after POWER");
+    KevMsg msg{};
+    int links = 0, assocs = 0;
+    while (recv_kev(fd_80211, &msg) && msg.event_code != 10) {
+      check(msg.event_code != 1, "POWER writes do not echo POWER_CHANGED");
+      if (msg.event_code == 4) {
+        ++links;
+        check(msg.data[16] == (up ? 0 : 1), "LINK_CHANGED direction follows guest power");
+      }
+      if (msg.event_code == 9) ++assocs;
+    }
+    check(msg.event_code == 10 && links == 1 && assocs == (up ? 1 : 0),
+          "one link transition and ASSOC_DONE only on reconnect");
+  };
+
+  // Settings sends {version, radio count, state[4]} with req_val zero in both directions.
+  uint32_t power[6] = {1, 1, 0};
+  check(!a80211_set(19, power, sizeof power).err && !a80211_set(19, power, sizeof power).err,
+        "POWER off and reassertion accepted");
+  check(!a80211_get(19, power, sizeof power).err && power[2] == 0, "POWER stays off");
+  check(!a80211_set(20, nullptr, 0).err, "ASSOCIATE while off");
+  wifi::Report next = make_report("NextAP", wifi::kSecWpa3Sae, 5240, htonl(0xc0a80133u));
+  wifi::report({});
+  wifi::report(next);
+  wifi::report(next);
+  int32_t value = -1;
+  check(!a80211_get(19, power, sizeof power).err && power[2] == 0 &&
+            !a80211_get(13, nullptr, 0, &value).err && value == 0 &&
+            !a80211_get(21, nullptr, 0, &value).err && value == 2,
+        "host reconnect does not restore guest power or association");
+  char ssid[32] = {};
+  check(a80211_get(1, ssid, sizeof ssid).err == darwin::ENXIO_ &&
+            a80211_get(103, nullptr, 0).err == darwin::ENXIO_,
+        "off hides SSID and CURRENT_NETWORK");
+  expect_link(false);
+  KevMsg msg{};
+  check(!recv_kev(fd_dl, &msg, 0), "guest power-off keeps effective IPv4 up");
+  check(a80211_get(11, nullptr, 0).err == darwin::EIO_, "no scan results while off");
+
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err && !a80211_set(19, power, sizeof power).err,
+        "POWER on and reassertion accepted");
+  check(!a80211_get(19, power, sizeof power).err && power[2] == 1 &&
+            !a80211_get(13, nullptr, 0, &value).err && value == 4 &&
+            !a80211_get(1, ssid, sizeof ssid).err && !strcmp(ssid, "NextAP"),
+        "POWER on restores the latest Android association without another report");
+  expect_link(true);
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 13, "guest reconnect announces en0");
+
+  // Without another effective route, a real link-down event is required.
+  g_mock_en0_addr.store(0, std::memory_order_release);
+  wifi::report(next);
+  check(!a80211_set(19, nullptr, 0, 0).err && !wifi::powered(), "scalar POWER off");
+  check(recv_kev(fd_dl, &msg) && msg.event_code == 12, "guest disconnect without effective IPv4");
+
+  // Enabling isn't a request to turn on the phone's radio or invent an association.
+  wifi::report({});
+  check(!a80211_set(19, power, sizeof power).err && !wifi::powered() && !wifi::associated(),
+        "Android radio off remains off");
+  wifi::report(next);
+  check(wifi::powered() && wifi::associated(), "enabling resumes following the host");
+}
+
 void test_events_and_handover() {
   int fd_80211 = open_filtered_kev(6, 1);
   int fd_dl = open_filtered_kev(1, 2);
@@ -378,18 +469,6 @@ void test_events_and_handover() {
   KevMsg msg{};
   check(recv_kev(fd_80211, &msg) && msg.event_code == 4,
         "initial 802.11 LINK_CHANGED delivered on filter setup");
-
-  // Reasserting power in response to a notification must not generate another one.
-  // Even a request for the opposite state cannot change the Android radio.
-  uint32_t power[6] = {1, 1, 1};  // version, radio count, state[4]
-  check(!a80211_set(19, power, sizeof power).err, "POWER on acknowledged");
-  power[2] = 0;
-  check(!a80211_set(19, power, sizeof power).err, "POWER off acknowledged");
-  check(!a80211_get(19, power, sizeof power).err && power[2] == 1,
-        "POWER still reports Android's state");
-  // SCAN_DONE follows both writes in the same event ring.
-  check(!a80211_set(10, nullptr, 0).err && recv_kev(fd_80211, &msg) && msg.event_code == 10,
-        "POWER writes do not echo POWER_CHANGED");
 
   // VPN changes effective en0 IP while underlying Wi-Fi IP stays unchanged.
   const uint32_t old_eff = g_mock_en0_addr.load(std::memory_order_acquire);
@@ -466,6 +545,8 @@ void test_events_and_handover() {
   check(strcmp(reinterpret_cast<const char*>(msg.data + 8), "en") == 0 && dl_unit == 0,
         "KEV_DL_LINK_ON carries name \"en\" and unit 0");
 
+  test_guest_power(fd_80211, fd_dl);
+
   wifi::on_fd_closed(fd_80211);
   wifi::on_fd_closed(fd_dl);
   wifi::on_fd_closed(fd_inet);
@@ -482,6 +563,7 @@ int main() {
   wifi::init();
   wifi::enable();
 
+  test_early_power();
   test_socket_and_security();
   test_events_and_handover();
 
