@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 
 /** Timing and wire format for the foreground scanner. */
 final class BluetoothDiscovery {
@@ -44,13 +45,26 @@ final class BluetoothDiscovery {
         return new Request(now, recent ? sequence : 0);
     }
 
-    synchronized boolean reserve(Request request) {
+    synchronized boolean consume(Request request) {
         if (request.input <= consumed) return false;
         consumed = request.input;
-        if (request.time < available[next]) return false;
-        available[next] = request.time + 30_000;
-        next = (next + 1) % available.length;
         return true;
+    }
+
+    // Serialize starts across panel sessions without holding the lock used
+    // by input and pause on the UI thread during the Android service call.
+    boolean tryStart(long now, BooleanSupplier start) {
+        synchronized (available) {
+            if (now < available[next] || !start.getAsBoolean()) return false;
+            available[next] = now + 30_000;
+            next = (next + 1) % available.length;
+            return true;
+        }
+    }
+
+    // LE startScan has no synchronous acceptance result.
+    boolean reserve(Request request) {
+        return consume(request) && tryStart(request.time, () -> true);
     }
 
     // One SOCK_SEQPACKET record. Six address bytes in network order,

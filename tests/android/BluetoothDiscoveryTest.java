@@ -70,6 +70,23 @@ public final class BluetoothDiscoveryTest {
         check(d.reserve(d.request(64001)));
         check(!d.reserve(d.request(95000)));  // never auto-renew
 
+        BluetoothDiscovery classic = new BluetoothDiscovery();
+        for (int i = 0; i < 3; ++i) {
+            classic.input(i);
+            check(classic.consume(classic.request(i)));  // active headset, skip radio
+            check(!classic.request(i).hasInput());      // idle repeat cannot reuse the gesture
+        }
+        classic.input(4);
+        check(classic.consume(classic.request(4)) && classic.tryStart(5, () -> true));
+        classic.input(6);
+        check(classic.consume(classic.request(6)) && !classic.tryStart(7, () -> false));  // Android rejected
+        for (int i = 8; i <= 9; ++i) {
+            classic.input(i);
+            check(classic.consume(classic.request(i)) && classic.tryStart(i, () -> true));
+        }
+        check(!classic.tryStart(30004, () -> { throw new AssertionError("radio started despite limit"); }));
+        check(classic.tryStart(30005, () -> true));  // expiry measured from start time
+
         byte[] address = {1,2,3,4,5,6};
         byte[] ad = {2,1,6};
         check(Arrays.equals(BluetoothDiscovery.record(address, 1, true, -59, ad),

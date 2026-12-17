@@ -223,7 +223,8 @@ final class BluetoothLink {
         synchronized (this) {
             if (closed) return false;
             if (classicRequest) {
-                if (classic != null || !inquiry.reserve(search)) return false;
+                // A skipped inquiry consumes the tap but no radio-start slot.
+                if (!inquiry.consume(search) || classic != null) return false;
                 classic = peer;
             } else {
                 if (le != null || !discovery.reserve(request)) return false;
@@ -237,7 +238,7 @@ final class BluetoothLink {
     private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest) {
         try (LocalSocket owned = peer) {
             if (closed || Os.poll(fds, 0) != 0) return;
-            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds);
+            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry);
             else scanLe(owned.getFileDescriptor(), fds);
         } catch (ErrnoException | IOException | RuntimeException e) {
             if (!closed) Log.w(TAG, "Bluetooth scan unavailable");

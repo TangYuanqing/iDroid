@@ -14,6 +14,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.net.MacAddress;
 import android.os.Build;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -53,7 +54,7 @@ final class BluetoothInquiry extends BroadcastReceiver {
         return !adapter.isDiscovering();
     }
 
-    static void scan(Context context, StructPollfd[] fds) throws ErrnoException {
+    static void scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry) throws ErrnoException {
         BluetoothAdapter adapter = BluetoothLink.adapter(context);
         if (adapter == null) return;
         BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd);
@@ -70,7 +71,7 @@ final class BluetoothInquiry extends BroadcastReceiver {
                 Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
         try {
             if (!idle(context, adapter) || receiver.stopped || Os.poll(fds, 0) != 0) return;
-            receiver.started = adapter.startDiscovery();
+            receiver.started = inquiry.tryStart(SystemClock.elapsedRealtime(), adapter::startDiscovery);
             if (receiver.started) Os.poll(fds, BluetoothDiscovery.SCAN_MS);
         } finally {
             receiver.stopped = true;
