@@ -254,7 +254,7 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
   the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
 
-### Bluetooth LE discovery
+### Bluetooth discovery
 
 On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
 iPhone guest. Android asks for **Nearby devices** access on first use. If its
@@ -265,10 +265,10 @@ The firmware remembers the iOS switch across restarts.
 With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
 IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
 Safe mode and unsupported devices keep the idle VM path. The stock daemon
-handles apps and their iOS permissions. On this build
-removing Inquiry and Inquiry Cancel from the controller's command bitmap
-also stops LE setup. The controller completes those timers with no Classic
-results. Only LE discovery uses the Android scanner.
+handles apps and their iOS permissions. On this build, Settings uses Classic
+Inquiry in addition to LE scanning. A foreground inquiry can deliver real
+BR/EDR sightings to the stock Settings list. The guest gets no direct access
+to Android's controller or list of bonded devices.
 
 Powering off in Settings resets and closes the transport. Reopening it sends
 a one-byte `P` notice on its own connection. Only a foreground notice after
@@ -280,11 +280,26 @@ daemon uses the guest's BluetoothManager to request power off. It never
 powers the guest on. No Android setting stores a second power state.
 
 The panel accepts one connection per scan on a private Unix sequenced-packet
-socket. Both ends check the peer UID. Each packet holds six address bytes in
-network order, address type, connectable flag, signed RSSI and up to 62 bytes
-of legacy advertising and scan response data. Android 12–14 lacks a public
-address-type API, so these releases use the public-address encoding. The
-controller validates the fields and constructs HCI events locally.
+socket. Both ends check the peer UID. A silent connection requests LE reports.
+Each report holds six address bytes in network order, address type, connectable
+flag, signed RSSI and up to 62 bytes of legacy advertising and scan response
+data. Android 12–14 lacks a public address-type API, so these releases use
+the public-address encoding.
+
+An `I` requests Classic discovery. Reports carry the address, Class of Device,
+signed RSSI and UTF-8 name. Only named devices seen during this search are
+reported, once each. On API 36.1 and later the panel checks the discovery
+transport. Older releases only report the device type, so dual-mode devices
+can be ambiguous. The controller constructs the HCI events locally, including
+the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
+limit and the guest's deadline all close the inquiry socket.
+
+Android Classic discovery is system-wide. The panel skips it during another
+discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
+checks bonded devices for active links. It stops its own request when Android
+reports a connection. To test, put an accessory in discoverable mode before
+opening **Settings → Bluetooth** with Android idle. Look for its name under
+Devices. Leave and reopen the page for another scan.
 
 To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
 Bluetooth in iOS and start a CoreBluetooth scan from a button. Expect
@@ -298,9 +313,11 @@ audio support.
 The same HCI enable request occurs at startup and while idle. To limit radio
 use, the panel serves a request only within two seconds of user input or
 approval after the Home Screen is ready. It ignores requests shorter than
-350 ms and allows three starts per rolling thirty seconds, up to ten seconds
-each. Settings and an app can scan in quick succession. Losing focus or ending the
-request stops the scan. A delayed or unattended app scan may return no results.
+350 ms and allows three starts per transport per rolling thirty seconds, up
+to ten seconds each. On 24B156 Settings requests 5.12-second inquiries. One
+tap can start both LE and Classic discovery. Idle repeats do not restart the
+radio scan. Losing focus or ending the request stops the scan. A delayed or
+unattended app scan may return no results.
 
 ## Guest networking
 

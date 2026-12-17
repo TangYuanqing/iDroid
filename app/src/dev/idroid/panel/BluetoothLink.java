@@ -30,11 +30,13 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 
-/** Foreground BLE discovery only. No commands go to Android's controller. */
+/** Foreground discovery only. No guest commands go to Android's controller. */
 final class BluetoothLink {
     private static final String TAG = "iDroidBluetooth";
     // The rate limit survives a temporary loss of focus.
     private static final BluetoothDiscovery discovery = new BluetoothDiscovery();
+    // Settings asks for both transports on one tap. Limit them independently.
+    private static final BluetoothDiscovery inquiry = new BluetoothDiscovery();
 
     static File path(Context c) {
         return new File(Device.PHONE.home(c), "discovery.sock");
@@ -76,7 +78,7 @@ final class BluetoothLink {
         try {
             return new BluetoothLink(c, powerOn, reconcile);
         } catch (ErrnoException | IOException | RuntimeException e) {
-            Log.w(TAG, "BLE link unavailable");
+            Log.w(TAG, "Bluetooth link unavailable");
             return null;
         }
     }
@@ -86,7 +88,7 @@ final class BluetoothLink {
     private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
     private final LocalServerSocket listener;
     private volatile boolean closed;
-    private LocalSocket current;
+    private LocalSocket current, le, classic;
     private boolean awaitingAccess;
 
     private BluetoothLink(Activity activity, Runnable powerOn, Runnable reconcile) throws IOException, ErrnoException {
@@ -108,7 +110,7 @@ final class BluetoothLink {
             bound.close();
             throw e;
         }
-        new Thread(this::serve, "ble-discovery").start();
+        new Thread(this::serve, "bluetooth-discovery").start();
     }
 
     private static void shutdown(FileDescriptor fd) {
@@ -119,13 +121,18 @@ final class BluetoothLink {
     synchronized void close() {
         closed = true;
         discovery.pause();
+        inquiry.pause();
         notifyAll();
         shutdown(bound.getFileDescriptor());
         if (current != null) shutdown(current.getFileDescriptor());
+        if (le != null) shutdown(le.getFileDescriptor());
+        if (classic != null) shutdown(classic.getFileDescriptor());
     }
 
     void input() {
-        discovery.input(SystemClock.elapsedRealtime());
+        long now = SystemClock.elapsedRealtime();
+        discovery.input(now);
+        inquiry.input(now);
     }
 
     // Let the controller queue its scan while Android asks for access.
@@ -133,7 +140,10 @@ final class BluetoothLink {
     synchronized void accessResult(boolean allowed) {
         if (!awaitingAccess || closed) return;
         if (allowed) input();
-        else discovery.pause();
+        else {
+            discovery.pause();
+            inquiry.pause();
+        }
         awaitingAccess = false;
         notifyAll();
     }
@@ -155,43 +165,51 @@ final class BluetoothLink {
     private void serve() {
         try {
             while (!closed) {
-                LocalSocket accepted = listener.accept();
-                try (LocalSocket peer = accepted) {
+                LocalSocket peer = listener.accept();
+                boolean transferred = false;
+                try {
                     synchronized (this) {
                         if (closed) break;
                         current = peer;
                     }
                     if (peer.getPeerCredentials().getUid() == android.os.Process.myUid())
-                        handle(peer.getFileDescriptor());
+                        transferred = handle(peer);
                 } catch (ErrnoException | IOException | RuntimeException e) {
-                    if (!closed) Log.w(TAG, "BLE scan unavailable");
+                    if (!closed) Log.w(TAG, "Bluetooth scan unavailable");
                 } finally {
                     synchronized (this) { current = null; }
+                    if (!transferred) peer.close();
                 }
             }
         } catch (IOException e) {
-            if (!closed) Log.w(TAG, "BLE link closed");
+            if (!closed) Log.w(TAG, "Bluetooth link closed");
         } finally {
             try { listener.close(); } catch (IOException ignored) { }
             try { bound.close(); } catch (IOException ignored) { }
         }
     }
 
-    private void handle(FileDescriptor fd) throws ErrnoException, IOException {
-        BluetoothDiscovery.Request request = discovery.request(SystemClock.elapsedRealtime());
-        if (!HomeReady.isSince(activity, 0)) return;
+    // Return true only if a scanner took ownership of the socket. Keep the
+    // listener free for power notices and the other transport during a scan.
+    private boolean handle(LocalSocket peer) throws ErrnoException, IOException {
+        FileDescriptor fd = peer.getFileDescriptor();
+        long now = SystemClock.elapsedRealtime();
+        BluetoothDiscovery.Request request = discovery.request(now);
+        BluetoothDiscovery.Request search = inquiry.request(now);
+        if (!HomeReady.isSince(activity, 0)) return false;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-        // Only an opening controller sends 'P'. A scan is a connection held
-        // open with no input. Discard short filter changes without a prompt.
-        if (Os.poll(fds, 350) != 0) {
+        // Only an opening controller sends 'P'. 'I' is Classic Inquiry.
+        // A silent connection is LE. Ignore transient filter changes.
+        boolean classicRequest = Os.poll(fds, 350) != 0;
+        if (classicRequest) {
             byte[] msg = new byte[2];
-            if (!closed && (p.revents & OsConstants.POLLIN) != 0
-                    && Os.read(fd, msg, 0, msg.length) == 1 && msg[0] == 'P'
-                    && scanner(activity) == null) {
+            if (closed || (p.revents & OsConstants.POLLIN) == 0
+                    || Os.read(fd, msg, 0, msg.length) != 1) return false;
+            if (msg[0] == 'P' && scanner(activity) == null) {
                 if (request.hasInput()) {
                     requestAccess();
                 } else {
@@ -200,9 +218,38 @@ final class BluetoothLink {
                     activity.runOnUiThread(() -> { if (!closed) reconcile.run(); });
                 }
             }
-            return;
+            if (msg[0] != 'I' || !search.hasInput() || Os.poll(fds, 350) != 0) return false;
         }
-        if (closed || !discovery.reserve(request)) return;
+        synchronized (this) {
+            if (closed) return false;
+            if (classicRequest) {
+                if (classic != null || !inquiry.reserve(search)) return false;
+                classic = peer;
+            } else {
+                if (le != null || !discovery.reserve(request)) return false;
+                le = peer;
+            }
+        }
+        new Thread(() -> scan(peer, fds, classicRequest), classicRequest ? "bt-inquiry" : "ble-scan").start();
+        return true;
+    }
+
+    private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest) {
+        try (LocalSocket owned = peer) {
+            if (closed || Os.poll(fds, 0) != 0) return;
+            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds);
+            else scanLe(owned.getFileDescriptor(), fds);
+        } catch (ErrnoException | IOException | RuntimeException e) {
+            if (!closed) Log.w(TAG, "Bluetooth scan unavailable");
+        } finally {
+            synchronized (this) {
+                if (classicRequest) classic = null;
+                else le = null;
+            }
+        }
+    }
+
+    private void scanLe(FileDescriptor fd, StructPollfd[] fds) throws ErrnoException {
         BluetoothLeScanner scanner = scanner(activity);
         if (scanner == null || closed) return;
         class Reports extends ScanCallback {

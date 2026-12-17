@@ -38,6 +38,8 @@ struct Controller {
   uint8_t address[6] = {2, 0, 0, 0x7a, 0xd2, 2};  // fwprep registry, HCI byte order
   uint8_t name[248]{}, device_class[3]{}, eir[241]{};
   uint8_t inquiry_mode = 0, pairing = 0, page_scan = 0, le_host = 0;
+  uint8_t remaining = 0;
+  bool inquiry_complete = true, results[3] = {true, true, false};
   bool scanning = false, meta_events = false, reports = false;
   Clock::time_point inquiry = never;
 
@@ -87,8 +89,7 @@ struct Controller {
       case 0x1002:  // Supported Commands (Vol 4 E, 6.27)
         if (required(0)) {
           // 24B156 skips LE setup as well if Inquiry/Cancel are missing.
-          // Service those timers locally, without starting Android Classic discovery.
-          data[0] = 0x03;
+          data[0] = 0x03;   // Inquiry and Inquiry Cancel
           data[5] = 0xc0;   // Set Event Mask, Reset
           data[7] = 0xc3;   // local name and scan enable
           data[9] = 0x03;   // class of device
@@ -134,7 +135,13 @@ struct Controller {
         break;
       case 0x1009: read(address, sizeof address); break;
       case 0x0c01:
-        if (required(8)) meta_events = p[7] & 0x20;
+        if (required(8)) {
+          inquiry_complete = p[0] & 1;
+          results[0] = p[0] & 2;     // Inquiry Result
+          results[1] = p[4] & 2;     // Inquiry Result with RSSI
+          results[2] = p[5] & 0x40;  // Extended Inquiry Result
+          meta_events = p[7] & 0x20;
+        }
         break;
       case 0x2001:
         if (required(8)) reports = p[0] & 2;
@@ -194,7 +201,10 @@ struct Controller {
       case 0x0401:  // Inquiry is asynchronous: Command Status now, completion later.
         if (!required(5) || !p[3] || p[3] > 0x30) status = 0x12;
         else if (inquiry != never) status = 0x0c;
-        else inquiry = Clock::now() + std::chrono::milliseconds(1280 * p[3]);
+        else {
+          inquiry = Clock::now() + std::chrono::milliseconds(1280 * p[3]);
+          remaining = p[4];  // zero means there is no response limit
+        }
         event[1] = 0x0f;
         event[3] = status;
         event[4] = 1;
@@ -229,11 +239,12 @@ struct Controller {
   }
 
   bool discovering() const { return scanning && meta_events && reports; }
+  bool inquiring() const { return inquiry != never && results[inquiry_mode]; }
 };
 
 // One connection for the power-on notice, then one per scan. A closing peer
 // ends a scan. Android never sends HCI commands.
-int connect_panel() {
+int connect_panel(char notice = 0) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (!socket_path || strlen(socket_path) >= sizeof addr.sun_path) return -1;
@@ -243,7 +254,8 @@ int connect_panel() {
   ucred peer{};
   socklen_t size = sizeof peer;
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
-      getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid()) {
+      getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
+      (notice && send(fd, &notice, 1, MSG_NOSIGNAL) != 1)) {
     close(fd);
     return -1;
   }
@@ -298,6 +310,40 @@ unsigned advertisement(const uint8_t* record, size_t n, uint8_t* out) {
   return length;
 }
 
+// Inquiry Result, Inquiry Result with RSSI and Extended Inquiry Result
+// (Vol 4 E, 7.7.2, 7.7.33 and 7.7.38). The panel supplies data, never
+// packet headers or EIR fields. Only the last mode carries a device name.
+unsigned inquiry_result(unsigned mode, const uint8_t* record, size_t n, uint8_t* out) {
+  if (n <= 10 || n > 10 + 248 || (record[6] & 3)) return 0;
+  int rssi = static_cast<int8_t>(record[9]);
+  if (rssi < -127 || rssi > 20) return 0;
+  if (std::all_of(record, record + 6, [](uint8_t b) { return b == 0; }) ||
+      std::all_of(record, record + 6, [](uint8_t b) { return b == 0xff; }) ||
+      std::any_of(record + 10, record + n, [](uint8_t b) { return b < 32 || b == 127; })) return 0;
+  out[0] = 4;
+  out[1] = mode == 2 ? 0x2f : mode == 1 ? 0x22 : 2;
+  out[2] = mode == 2 ? 255 : 15;
+  out[3] = 1;
+  std::reverse_copy(record, record + 6, out + 4);
+  out[10] = 1;  // page scan repetition mode R1
+  memcpy(out + (mode ? 12 : 13), record + 6, 3);  // class of device
+  if (mode) out[17] = record[9];
+  if (mode == 2) {
+    const uint8_t* name = record + 10;
+    size_t length = n - 10;
+    // 240 EIR octets include length and AD type. Cut only between UTF-8 characters.
+    if (length > 238) {
+      length = 238;
+      while (length && (name[length] & 0xc0) == 0x80) --length;
+      if (!length) return 0;
+    }
+    out[18] = 1 + length;
+    out[19] = length == n - 10 ? 9 : 8;  // complete or shortened local name
+    memcpy(out + 20, name, length);
+  }
+  return 3u + out[2];
+}
+
 // Every event fits in PIPE_BUF, so a write sends the whole event or fails.
 // Host threads block SIGPIPE (create_host_thread).
 bool send_event(int fd, const uint8_t* p, size_t n) {
@@ -316,12 +362,9 @@ void* serve(void* opaque) {
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
-  int power = connect_panel();
-  if (power >= 0) {
-    send(power, "P", 1, MSG_NOSIGNAL);
-    close(power);
-  }
-  int scan = -1;
+  int power = connect_panel('P');
+  if (power >= 0) close(power);
+  int scan = -1, inquiry = -1;
   uint8_t packet[259];
   size_t have = 0;
   while (true) {
@@ -329,16 +372,29 @@ void* serve(void* opaque) {
     if (state.inquiry != never) {
       auto now = Clock::now();
       if (now >= state.inquiry) {
+        if (inquiry >= 0) close(std::exchange(inquiry, -1));
         constexpr uint8_t complete[] = {4, 1, 1, 0};
-        if (!send_event(events, complete, sizeof complete)) break;
+        if (state.inquiry_complete && !send_event(events, complete, sizeof complete)) break;
         state.inquiry = never;
       } else timeout = std::chrono::ceil<std::chrono::milliseconds>(state.inquiry - now).count();
     }
-    pollfd fds[] = {{commands, POLLIN, 0}, {scan, POLLIN, 0}, {events, 0, 0}};
-    int r = poll(fds, 3, timeout);
+    pollfd fds[] = {{commands, POLLIN, 0}, {scan, POLLIN, 0}, {events, 0, 0}, {inquiry, POLLIN, 0}};
+    int r = poll(fds, 4, timeout);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 || fds[2].revents) break;
     if (!fds[0].revents) {
+      if (fds[3].revents) {
+        uint8_t record[10 + 248], result[258]{};
+        ssize_t n = recv(inquiry, record, sizeof record, MSG_TRUNC);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) close(std::exchange(inquiry, -1));
+        else if (Clock::now() < state.inquiry) {
+          unsigned size = inquiry_result(state.inquiry_mode, record, n, result);
+          if (size && send_event(events, result, size)) {
+            if (state.remaining && !--state.remaining) state.inquiry = Clock::now();
+          } else if (size && errno != EAGAIN) break;
+        }
+      }
       if (fds[1].revents) {
         uint8_t record[9 + 62], reports[2 * (15 + 31)];
         ssize_t n = recv(scan, record, sizeof record, MSG_TRUNC);
@@ -363,8 +419,13 @@ void* serve(void* opaque) {
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
     bool active = state.discovering();
+    bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
     if (!send_event(events, event, size)) break;
+    if (searching != state.inquiring()) {
+      if (inquiry >= 0) close(inquiry);
+      inquiry = state.inquiring() ? connect_panel('I') : -1;
+    }
     if (active != state.discovering()) {
       if (scan >= 0) close(scan);
       scan = state.discovering() ? connect_panel() : -1;
@@ -372,6 +433,7 @@ void* serve(void* opaque) {
     have = 0;
   }
   if (scan >= 0) close(scan);
+  if (inquiry >= 0) close(inquiry);
   close(commands);
   close(events);
   return nullptr;

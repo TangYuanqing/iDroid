@@ -161,14 +161,88 @@ int main() {
   command(0xfe29, {1,2,1,2,9,0,0,0,0});
   assert(!ready(server, 25));  // a timed-out scan does not restart
   command(0x0c03);
-  send_bytes(tx, {1,1,4,5,0x33,0x8b,0x9e,1,0});
-  assert(event(rx) == Bytes({4,15,4,0,1,1,4}));
+  auto inquiry = [&](uint8_t length, uint8_t count = 0, uint8_t status = 0) {
+    send_bytes(tx, {1,1,4,5,0x33,0x8b,0x9e,length,count});
+    assert(event(rx) == Bytes({4,15,4,status,1,1,4}));
+  };
+  auto accept_inquiry = [&] {
+    assert(ready(server));
+    int fd = accept(server, nullptr, nullptr);
+    assert(fd >= 0 && ready(fd) && read(fd, &byte, 1) == 1 && byte == 'I');
+    return fd;
+  };
+  auto ended = [&](int fd) {
+    assert(ready(fd) && read(fd, &byte, 1) == 0);
+    close(fd);
+  };
+  inquiry(0, 0, 0x12);
+  inquiry(49, 0, 0x12);
+  assert(!ready(server, 0));
+  command(0x0c45, {2});
+  inquiry(1);
+  assert(!ready(server, 25));  // Extended Inquiry Result is masked at reset.
   command(0x0402);
+  command(0x0c01, {3,0,0,0,2,64,0,32});
+  inquiry(4, 64);  // 24B156 Settings
+  int br = accept_inquiry();
+  inquiry(4, 64, 0x0c);
+  assert(!ready(server, 25));
+  Bytes audio{1,2,3,4,5,6,0x18,4,0x24,200,'B','T'};
+  send_bytes(br, Bytes(259, 'X'));
+  send_bytes(br, Bytes(audio.begin(), audio.begin() + 10));
+  send_bytes(br, {1,2,3,4,5,6,0x18,4,0x24,127,'B','T'});
+  for (int i : {6,9,10}) {
+    Bytes bad = audio;
+    bad[i] = i == 6 ? 1 : i == 9 ? 128 : 0;
+    send_bytes(br, bad);
+  }
+  send_bytes(br, audio);
+  Bytes expected{4,47,255,1,6,5,4,3,2,1,1,0,0x18,4,0x24,0,0,200,3,9,'B','T'};
+  expected.resize(258);
+  assert(event(rx) == expected);
+  // Incomplete UTF-8 at the EIR boundary must not reach bluetoothd.
+  Bytes large(audio.begin(), audio.begin() + 10);
+  large.resize(10 + 237, 'X');
+  large.insert(large.end(), {0xe9,0x9f,0xb3});
+  send_bytes(br, large);
+  auto eir = event(rx);
+  assert(eir.size() == 258 && eir[18] == 238 && eir[19] == 8 && eir[256] == 'X' && !eir[257]);
+  // The LE stream stays up when Classic Inquiry ends.
+  command(0x2001, {2,0,0,0,0,0,0,0});
+  command(0x200c, {1,0});
+  assert(ready(server));
+  peer = accept(server, nullptr, nullptr);
+  assert(peer >= 0);
+  command(0x0402);
+  ended(br);
   command(0x0402, {}, 0x0c);
-  send_bytes(tx, {1,1,4,5,0x33,0x8b,0x9e,1,0});
-  assert(event(rx) == Bytes({4,15,4,0,1,1,4}));
+  send_bytes(peer, {1,2,3,4,5,6,1,1,197,2,1,6});
+  assert(event(rx) == Bytes({4,62,15,2,1,0,1,6,5,4,3,2,1,3,2,1,6,197}));
+  command(0x200c, {0,0});
+  ended(peer);
+  for (uint8_t mode : {0,1,2}) {
+    command(0x0c45, {mode});
+    inquiry(4, 1);
+    br = accept_inquiry();
+    send_bytes(br, audio);
+    if (mode == 0) assert(event(rx) == Bytes({4,2,15,1,6,5,4,3,2,1,1,0,0,0x18,4,0x24,0,0}));
+    if (mode == 1) assert(event(rx) == Bytes({4,34,15,1,6,5,4,3,2,1,1,0,0x18,4,0x24,0,0,200}));
+    if (mode == 2) assert(event(rx) == expected);
+    assert(event(rx) == Bytes({4,1,1,0}));  // hit response limit, no 5 s wait
+    ended(br);
+  }
+  inquiry(4);
+  br = accept_inquiry();
+  command(0x0c03);
+  ended(br);
+  inquiry(1);
+  br = accept_inquiry();
   assert(event(rx) == Bytes({4,1,1,0}));
+  ended(br);
+  inquiry(4);
+  br = accept_inquiry();
   close(tx);
+  ended(br);
   assert(ready(rx) && read(rx, &byte, 1) == 0);
   close(rx);
   tx = open_endpoint(true, O_WRONLY);

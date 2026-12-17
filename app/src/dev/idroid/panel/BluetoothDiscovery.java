@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import java.nio.charset.StandardCharsets;
+
 /** Timing and wire format for the foreground scanner. */
 final class BluetoothDiscovery {
     static final int SCAN_MS = 10_000;
@@ -63,6 +65,27 @@ final class BluetoothDiscovery {
         packet[7] = (byte) (connectable ? 1 : 0);
         packet[8] = (byte) rssi;
         System.arraycopy(ad, 0, packet, 9, ad.length);
+        return packet;
+    }
+
+    // A Classic record contains the address, little-endian Class of Device,
+    // signed dBm and the UTF-8 remote name (Bluetooth Core Vol 3 C, 3.2.2).
+    static byte[] accessory(byte[] address, int deviceClass, int rssi, String name) {
+        if (address == null || address.length != 6 || (deviceClass & 0xff000003) != 0
+                || rssi < -127 || rssi > 20
+                || name == null || name.length() > 248 || name.trim().isEmpty()) return null;
+        for (int i = 0; i < name.length(); i++) {
+            if (Character.isISOControl(name.charAt(i))) return null;
+        }
+        byte[] utf8 = name.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length > 248) return null;
+        byte[] packet = new byte[10 + utf8.length];
+        System.arraycopy(address, 0, packet, 0, 6);
+        packet[6] = (byte) deviceClass;
+        packet[7] = (byte) (deviceClass >> 8);
+        packet[8] = (byte) (deviceClass >> 16);
+        packet[9] = (byte) rssi;
+        System.arraycopy(utf8, 0, packet, 10, utf8.length);
         return packet;
     }
 }

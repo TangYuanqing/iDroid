@@ -82,6 +82,22 @@ public final class BluetoothDiscoveryTest {
         check(BluetoothDiscovery.record(address, 255, false, -50, ad) == null);
         check(BluetoothDiscovery.record(new byte[5], 0, true, -50, ad) == null);
         check(BluetoothDiscovery.record(null, 0, false, -50, ad) == null);
+
+        check(Arrays.equals(BluetoothDiscovery.accessory(address, 0x240418, -56, "音"),
+                new byte[]{1,2,3,4,5,6,0x18,4,0x24,-56,(byte)0xe9,(byte)0x9f,(byte)0xb3}));
+        check(BluetoothDiscovery.accessory(null, 0x540, -12, "Keys") == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, -128, "Keys") == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, 21, "Keys") == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, 127, "Keys") == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, -127, "Keys") != null);
+        check(BluetoothDiscovery.accessory(address, 0x1000540, -12, "Keys") == null);
+        check(BluetoothDiscovery.accessory(address, 0x541, -12, "Keys") == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, -12, null) == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, -12, "   ") == null);
+        check(BluetoothDiscovery.accessory(address, 0x540, -12, "a\0b") == null);
+        String max = new String(new char[248]).replace('\0', 'a');
+        check(BluetoothDiscovery.accessory(address, 0x540, -12, max).length == 258);
+        check(BluetoothDiscovery.accessory(address, 0x540, -12, max.substring(1) + "音") == null);
         System.out.println("BluetoothDiscoveryTest: ok");
     }
 }
