@@ -141,6 +141,14 @@ int main() {
   send_bytes(peer, record);
   assert(event(rx) == Bytes({4,62,15,2,1,2,0,6,5,4,3,2,1,3,2,1,6,180}));
   assert(event(rx) == Bytes({4,62,16,2,1,4,0,6,5,4,3,2,1,4,3,9,'B','T',180}));
+  // No AD fields at all before the 31-byte boundary. A truncated
+  // response must not leak an empty report, a valid one needs both.
+  record[9] = record[10] = record[11] = 0;
+  send_bytes(peer, Bytes(record.begin(), record.end() - 4));
+  send_bytes(peer, Bytes(record.begin(), record.end() - 1));
+  send_bytes(peer, record);
+  assert(event(rx) == Bytes({4,62,12,2,1,2,0,6,5,4,3,2,1,0,180}));
+  assert(event(rx) == Bytes({4,62,16,2,1,4,0,6,5,4,3,2,1,4,3,9,'B','T',180}));
   command(0x200c, {0, 0});
   uint8_t byte;
   assert(ready(peer) && read(peer, &byte, 1) == 0);

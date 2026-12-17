@@ -42,7 +42,7 @@ final class BluetoothPower {
         // until we have both a grant and focus. onStop always disconnects.
         if (pending != 0) return;
         if (foreground && link == null) {
-            link = BluetoothLink.open(activity, this::powerOn);
+            link = BluetoothLink.open(activity, this::powerOn, this::reconcile);
             if (link == null) return;
             IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
             // The Bluetooth service can run outside the system UID.

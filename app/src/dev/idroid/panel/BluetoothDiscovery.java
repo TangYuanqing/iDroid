@@ -9,7 +9,7 @@ final class BluetoothDiscovery {
     // bluetoothd reprograms the same LE scan at boot and periodically when
     // idle. Only a request following panel input can start a scan. Consume
     // that input once, even if the guest immediately changes its filters.
-    private long interaction = -1;
+    private long interaction, sequence, consumed;
     // Allow a scan in Settings followed immediately by a scan in an app.
     // Each of three slots can be used once per rolling thirty seconds.
     private final long[] available = new long[3];
@@ -17,21 +17,36 @@ final class BluetoothDiscovery {
 
     synchronized void input(long now) {
         interaction = now;
+        ++sequence;
     }
 
     synchronized void pause() {
-        interaction = -1;
+        consumed = sequence;
     }
 
-    synchronized boolean recent(long request) {
-        return interaction >= 0 && request >= interaction && request - interaction <= 2000;
+    // Snapshot eligibility before waiting for a stable scan. A second tap
+    // during that wait belongs to the next request, even in the same ms.
+    static final class Request {
+        private final long time, input;
+
+        private Request(long time, long input) {
+            this.time = time;
+            this.input = input;
+        }
+
+        boolean hasInput() { return input != 0; }
     }
 
-    synchronized boolean reserve(long request) {
-        if (!recent(request)) return false;
-        interaction = -1;
-        if (request < available[next]) return false;
-        available[next] = request + 30_000;
+    synchronized Request request(long now) {
+        boolean recent = sequence > consumed && now >= interaction && now - interaction <= 2000;
+        return new Request(now, recent ? sequence : 0);
+    }
+
+    synchronized boolean reserve(Request request) {
+        if (request.input <= consumed) return false;
+        consumed = request.input;
+        if (request.time < available[next]) return false;
+        available[next] = request.time + 30_000;
         next = (next + 1) % available.length;
         return true;
     }

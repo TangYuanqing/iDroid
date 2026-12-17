@@ -71,10 +71,10 @@ final class BluetoothLink {
         }
     }
 
-    static BluetoothLink open(Activity c, Runnable powerOn) {
+    static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile) {
         if (!supported(c) || Device.current(c) != Device.PHONE) return null;
         try {
-            return new BluetoothLink(c, powerOn);
+            return new BluetoothLink(c, powerOn, reconcile);
         } catch (ErrnoException | IOException | RuntimeException e) {
             Log.w(TAG, "BLE link unavailable");
             return null;
@@ -82,16 +82,17 @@ final class BluetoothLink {
     }
 
     private final Activity activity;
-    private final Runnable powerOn;
+    private final Runnable powerOn, reconcile;
     private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
     private final LocalServerSocket listener;
     private volatile boolean closed;
     private LocalSocket current;
     private boolean awaitingAccess;
 
-    private BluetoothLink(Activity activity, Runnable powerOn) throws IOException, ErrnoException {
+    private BluetoothLink(Activity activity, Runnable powerOn, Runnable reconcile) throws IOException, ErrnoException {
         this.activity = activity;
         this.powerOn = powerOn;
+        this.reconcile = reconcile;
         File path = path(activity);
         try {
             StructStat st = Os.lstat(path.getPath());
@@ -177,7 +178,7 @@ final class BluetoothLink {
     }
 
     private void handle(FileDescriptor fd) throws ErrnoException, IOException {
-        long request = SystemClock.elapsedRealtime();
+        BluetoothDiscovery.Request request = discovery.request(SystemClock.elapsedRealtime());
         if (!HomeReady.isSince(activity, 0)) return;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
@@ -189,9 +190,16 @@ final class BluetoothLink {
         if (Os.poll(fds, 350) != 0) {
             byte[] msg = new byte[2];
             if (!closed && (p.revents & OsConstants.POLLIN) != 0
-                    && Os.read(fd, msg, 0, msg.length) == 1 && msg[0] == 'P' && discovery.recent(request)
-                    && scanner(activity) == null)
-                requestAccess();
+                    && Os.read(fd, msg, 0, msg.length) == 1 && msg[0] == 'P'
+                    && scanner(activity) == null) {
+                if (request.hasInput()) {
+                    requestAccess();
+                } else {
+                    // A late controller open cannot prompt. Recheck on the UI
+                    // thread so iOS does not stay on without radio access.
+                    activity.runOnUiThread(() -> { if (!closed) reconcile.run(); });
+                }
+            }
             return;
         }
         if (closed || !discovery.reserve(request)) return;

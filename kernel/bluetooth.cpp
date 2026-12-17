@@ -270,19 +270,20 @@ unsigned advertisement(const uint8_t* record, size_t n, uint8_t* out) {
       p += field;
     }
     unsigned size = p - start;
-    if (!size) break;
+    // A controller can pad even an empty first PDU to 31 bytes. The
+    // peripheral's only identifying fields may be in its scan response.
+    if (!part && end - start > 31 && !*p &&
+        std::all_of(p, start + 31, [](uint8_t b) { return b == 0; }))
+      p = start + 31;
+    const bool response = p < end && *p;
+    if (!size && !response) break;
+    if (part && response) return 0;
     uint8_t* event = out + length;
     event[0] = 4;
     event[1] = 0x3e;
     event[2] = 12 + size;
     event[3] = 2;
     event[4] = 1;
-    // A controller can also pad the first PDU with zeroes to 31 bytes.
-    if (!part && end - start > 31 && !*p &&
-        std::all_of(p, start + 31, [](uint8_t b) { return b == 0; }))
-      p = start + 31;
-    const bool response = p < end && *p;
-    if (part && response) return 0;
     if (part) event[5] = 4;            // SCAN_RSP
     else if (record[7]) event[5] = 0;  // ADV_IND
     else event[5] = response ? 2 : 3;  // ADV_SCAN_IND or ADV_NONCONN_IND
