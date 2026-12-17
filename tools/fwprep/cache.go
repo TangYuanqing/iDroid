@@ -182,6 +182,14 @@ var codePatches = []codePatch{
 		words: []uint32{0x911E8108}},
 	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
 		words: []uint32{0x911E8108}},
+	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
+	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
+	// the reference list with missing pictures and turns subsequent frames green (#2139).
+	// H.264 8.2.5.2 excludes both PrevRefFrameNum and its modular successor. For frames,
+	// branch to the field path's equality check before the common successor check
+	// (cbz w8, 0x2460E7C54). Genuine gaps still take the usual path.
+	{addr: 0x2460E7C48, cpuSubcache: ".44", always: true, sum: "9b8402508b5fcaa482a2300aacc7bbe77762bd698de8c86b7de0ea0d67b7511c",
+		words: []uint32{0x34000068}},
 	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
 	// takes its disabled path. Weather keeps the gradient instead of submitting
 	// a VFXLoadRequest. Removal requests still reach executeRequests: after
