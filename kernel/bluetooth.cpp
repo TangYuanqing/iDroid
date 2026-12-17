@@ -242,8 +242,8 @@ struct Controller {
   bool inquiring() const { return inquiry != never && results[inquiry_mode]; }
 };
 
-// One connection for the power-on notice, then one per scan. A closing peer
-// ends a scan. Android never sends HCI commands.
+// Separate connections for power, each scan and the visibility offer.
+// A closing peer ends a scan. Android never sends HCI commands.
 int connect_panel(char notice = 0) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
@@ -364,7 +364,8 @@ void* serve(void* opaque) {
   // up Android's permission UI. The panel also ignores this notice at boot.
   int power = connect_panel('P');
   if (power >= 0) close(power);
-  int scan = -1, inquiry = -1;
+  int scan = -1, inquiry = -1, visibility = -1;
+  bool offered = false, waiting = false;
   uint8_t packet[259];
   size_t have = 0;
   while (true) {
@@ -376,6 +377,10 @@ void* serve(void* opaque) {
         constexpr uint8_t complete[] = {4, 1, 1, 0};
         if (state.inquiry_complete && !send_event(events, complete, sizeof complete)) break;
         state.inquiry = never;
+        // The system prompt takes focus away from the panel, which stops
+        // scans. Let the first Inquiry finish before inviting the prompt.
+        if (waiting && visibility >= 0) send(visibility, "D", 1, MSG_NOSIGNAL);
+        waiting = false;
       } else timeout = std::chrono::ceil<std::chrono::milliseconds>(state.inquiry - now).count();
     }
     pollfd fds[] = {{commands, POLLIN, 0}, {scan, POLLIN, 0}, {events, 0, 0}, {inquiry, POLLIN, 0}};
@@ -422,6 +427,17 @@ void* serve(void* opaque) {
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
     if (!send_event(events, event, size)) break;
+    // Opening Bluetooth settings on 24B156 enables page scan and starts
+    // Inquiry in either order. Page scan is not discoverability. Offer a
+    // host action once per visit, never enable it from an HCI command.
+    if (!(state.page_scan & 2)) {
+      offered = false;
+      if (visibility >= 0) close(std::exchange(visibility, -1));
+    } else if (!offered && state.inquiring()) {
+      offered = true;
+      visibility = connect_panel('V');
+      waiting = visibility >= 0;
+    }
     if (searching != state.inquiring()) {
       if (inquiry >= 0) close(inquiry);
       inquiry = state.inquiring() ? connect_panel('I') : -1;
@@ -434,6 +450,7 @@ void* serve(void* opaque) {
   }
   if (scan >= 0) close(scan);
   if (inquiry >= 0) close(inquiry);
+  if (visibility >= 0) close(visibility);
   close(commands);
   close(events);
   return nullptr;

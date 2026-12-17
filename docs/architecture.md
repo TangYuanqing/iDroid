@@ -301,6 +301,23 @@ reports a connection. To test, put an accessory in discoverable mode before
 opening **Settings → Bluetooth** with Android idle. Look for its name under
 Devices. Leave and reopen the page for another scan.
 
+On 24B156, opening **Settings → Bluetooth** enables page scan and starts
+Inquiry in either order. When both are active the controller sends a
+one-byte `V` on a separate connection. It sends `D` once the first Inquiry
+completes so the Android dialog cannot interrupt the initial search. Page
+scan ending, reset or power-off closes the connection. A search alone or
+an idle repeat cannot request visibility.
+
+After recent foreground input, with Classic support and an idle adapter,
+the panel requests Nearby devices advertising access if needed and asks
+Android to make the phone discoverable for 45 seconds. If granting access
+takes focus away, reopen the Bluetooth page to try again. Declining leaves
+the guest switch alone. To test, accept the system prompt and look for the
+Android phone's existing name in another device's Bluetooth settings. The
+phone keeps its Bluetooth identity. Android owns the timeout, so visibility
+can outlast the page or even the guest. This adds no pairing or connection
+support in iOS.
+
 To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
 Bluetooth in iOS and start a CoreBluetooth scan from a button. Expect
 `poweredOn` and, with nearby advertisers, `didDiscoverPeripheral` callbacks.

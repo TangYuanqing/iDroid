@@ -12,6 +12,7 @@ import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -30,13 +31,17 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 
-/** Foreground discovery only. No guest commands go to Android's controller. */
+/** Foreground discovery and user-initiated visibility. No guest commands go to Android's controller. */
 final class BluetoothLink {
     private static final String TAG = "iDroidBluetooth";
     // The rate limit survives a temporary loss of focus.
     private static final BluetoothDiscovery discovery = new BluetoothDiscovery();
     // Settings asks for both transports on one tap. Limit them independently.
     private static final BluetoothDiscovery inquiry = new BluetoothDiscovery();
+    private final BluetoothDiscovery offers = new BluetoothDiscovery();
+    static final int ADVERTISE_PERMISSION = 74;
+    private static final int DISCOVERABLE = 75;
+    private static final int VISIBLE_SECONDS = 45;
 
     static File path(Context c) {
         return new File(Device.PHONE.home(c), "discovery.sock");
@@ -88,8 +93,8 @@ final class BluetoothLink {
     private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
     private final LocalServerSocket listener;
     private volatile boolean closed;
-    private LocalSocket current, le, classic;
-    private boolean awaitingAccess;
+    private LocalSocket current, le, classic, visibility;
+    private boolean awaitingAccess, awaitingAdvertise;
 
     private BluetoothLink(Activity activity, Runnable powerOn, Runnable reconcile) throws IOException, ErrnoException {
         this.activity = activity;
@@ -122,17 +127,20 @@ final class BluetoothLink {
         closed = true;
         discovery.pause();
         inquiry.pause();
+        offers.pause();
         notifyAll();
         shutdown(bound.getFileDescriptor());
         if (current != null) shutdown(current.getFileDescriptor());
         if (le != null) shutdown(le.getFileDescriptor());
         if (classic != null) shutdown(classic.getFileDescriptor());
+        if (visibility != null) shutdown(visibility.getFileDescriptor());
     }
 
     void input() {
         long now = SystemClock.elapsedRealtime();
         discovery.input(now);
         inquiry.input(now);
+        offers.input(now);
     }
 
     // Let the controller queue its scan while Android asks for access.
@@ -143,6 +151,7 @@ final class BluetoothLink {
         else {
             discovery.pause();
             inquiry.pause();
+            offers.pause();
         }
         awaitingAccess = false;
         notifyAll();
@@ -189,26 +198,35 @@ final class BluetoothLink {
         }
     }
 
-    // Return true only if a scanner took ownership of the socket. Keep the
+    // Return true only if a worker took ownership of the socket. Keep the
     // listener free for power notices and the other transport during a scan.
     private boolean handle(LocalSocket peer) throws ErrnoException, IOException {
         FileDescriptor fd = peer.getFileDescriptor();
         long now = SystemClock.elapsedRealtime();
         BluetoothDiscovery.Request request = discovery.request(now);
         BluetoothDiscovery.Request search = inquiry.request(now);
+        BluetoothDiscovery.Request offer = offers.request(now);
         if (!HomeReady.isSince(activity, 0)) return false;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-        // Only an opening controller sends 'P'. 'I' is Classic Inquiry.
+        // 'P' on power-on, 'I' for Inquiry, 'V' for the visibility action.
         // A silent connection is LE. Ignore transient filter changes.
         boolean classicRequest = Os.poll(fds, 350) != 0;
         if (classicRequest) {
             byte[] msg = new byte[2];
             if (closed || (p.revents & OsConstants.POLLIN) == 0
                     || Os.read(fd, msg, 0, msg.length) != 1) return false;
+            if (msg[0] == 'V') {
+                synchronized (this) {
+                    if (closed || visibility != null || !offer.hasInput()) return false;
+                    visibility = peer;
+                }
+                new Thread(() -> offerVisibility(peer, fds, offer), "bt-visibility").start();
+                return true;
+            }
             if (msg[0] == 'P' && scanner(activity) == null) {
                 if (request.hasInput()) {
                     requestAccess();
@@ -233,6 +251,73 @@ final class BluetoothLink {
         }
         new Thread(() -> scan(peer, fds, classicRequest), classicRequest ? "bt-inquiry" : "ble-scan").start();
         return true;
+    }
+
+    private void offerVisibility(LocalSocket peer, StructPollfd[] fds, BluetoothDiscovery.Request request) {
+        try (LocalSocket owned = peer) {
+            // Wait for the first Inquiry to finish. Leaving the page or turning
+            // Bluetooth off closes the socket instead. Ignore brief restarts.
+            byte[] done = new byte[2];
+            if (closed || Os.poll(fds, BluetoothDiscovery.SCAN_MS) <= 0
+                    || Os.read(fds[0].fd, done, 0, done.length) != 1 || done[0] != 'D'
+                    || Os.poll(fds, 350) != 0 || !offers.consume(request)) return;
+            BluetoothAdapter adapter = adapter(activity);
+            if (adapter == null || !BluetoothInquiry.idle(activity, adapter)
+                    || !activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+                    || Os.poll(fds, 0) != 0) return;
+            activity.runOnUiThread(() -> requestVisibility(peer, true));
+            // Keep the offer revocable while the main thread is busy or Android
+            // grants a newly added permission in an existing Nearby devices group.
+            Os.poll(fds, 5000);
+        } catch (ErrnoException | IOException | RuntimeException ignored) {
+            // Losing visibility must not affect either scan or the guest switch.
+        } finally {
+            synchronized (this) {
+                visibility = null;
+                awaitingAdvertise = false;
+            }
+        }
+    }
+
+    void advertisePermissionGranted() {
+        LocalSocket peer;
+        synchronized (this) {
+            if (!awaitingAdvertise) return;
+            awaitingAdvertise = false;
+            peer = visibility;
+        }
+        if (peer != null) requestVisibility(peer, false);
+    }
+
+    private void requestVisibility(LocalSocket peer, boolean askPermission) {
+        synchronized (this) {
+            if (closed || visibility != peer) return;
+        }
+        if (!activity.hasWindowFocus() || activity.isInPictureInPictureMode()
+                || activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            // The intent can ask to turn the radio on. Never send it for an off,
+            // transitioning or already discoverable adapter.
+            BluetoothAdapter adapter = adapter(activity);
+            if (adapter == null || !adapter.isEnabled()
+                    || adapter.getScanMode() != BluetoothAdapter.SCAN_MODE_CONNECTABLE) return;
+            if (activity.checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                if (askPermission) {
+                    synchronized (this) {
+                        if (visibility != peer || closed) return;
+                        awaitingAdvertise = true;
+                    }
+                    activity.requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE},
+                            ADVERTISE_PERMISSION);
+                }
+                return;
+            }
+            activity.startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                    .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, VISIBLE_SECONDS), DISCOVERABLE);
+        } catch (RuntimeException ignored) {
+            // The system may lack a handler or the user may revoke access.
+        }
     }
 
     private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest) {

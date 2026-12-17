@@ -239,9 +239,54 @@ int main() {
   br = accept_inquiry();
   assert(event(rx) == Bytes({4,1,1,0}));
   ended(br);
+  // Settings' visibility offer requires both page scan and Inquiry.
+  // Never forward the guest's name or change inquiry results.
+  auto accept_offer = [&] {
+    assert(ready(server));
+    int fd = accept(server, nullptr, nullptr);
+    uint8_t notice[2];
+    assert(fd >= 0 && ready(fd) && read(fd, notice, sizeof notice) == 1 && notice[0] == 'V');
+    return fd;
+  };
+  command(0x0c01, {3,0,0,0,2,64,0,32});
+  command(0x0c45, {2});
+  command(0x0c13, Bytes(248, 'Z'));
+  command(0x0c1a, {2});
+  assert(!ready(server, 25));
+  inquiry(1);
+  int offer = accept_offer();
+  br = accept_inquiry();
+  assert(!ready(offer, 25));  // a system dialog must not preempt the search
+  assert(event(rx) == Bytes({4,1,1,0}));
+  ended(br);
+  assert(ready(offer) && read(offer, &byte, 1) == 1 && byte == 'D');
+  inquiry(4, 1);
+  br = accept_inquiry();
+  assert(!ready(server, 25));
+  send_bytes(br, audio);
+  assert(event(rx) == expected);
+  assert(event(rx) == Bytes({4,1,1,0}));
+  ended(br);
+  assert(!ready(offer, 25));  // idle retries cannot renew visibility
+  command(0x0c1a, {0});
+  ended(offer);
+  // Inquiry first. The inquiry scan bit alone does not open the offer.
   inquiry(4);
   br = accept_inquiry();
+  command(0x0c1a, {1});
+  command(0x0c1a, {4}, 0x12);
+  assert(!ready(server, 25));
+  command(0x0c1a, {3});
+  offer = accept_offer();
+  command(0x0c03);
+  ended(offer);
+  ended(br);
+  inquiry(4);
+  br = accept_inquiry();
+  command(0x0c1a, {2});
+  offer = accept_offer();
   close(tx);
+  ended(offer);
   ended(br);
   assert(ready(rx) && read(rx, &byte, 1) == 0);
   close(rx);

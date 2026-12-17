@@ -66,6 +66,10 @@ final class BluetoothPower {
         if (link != null) link.input();
     }
 
+    void advertisePermissionGranted() {
+        if (focused && link != null && pending == 0) link.advertisePermissionGranted();
+    }
+
     // When the guest boots or regains focus, the radio may no longer be
     // available. Never enable iOS Bluetooth just because Android did.
     void reconcile() {

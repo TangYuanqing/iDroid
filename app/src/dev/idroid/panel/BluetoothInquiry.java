@@ -37,7 +37,7 @@ final class BluetoothInquiry extends BroadcastReceiver {
 
     // Discovery occupies the shared radio. Leave an existing discovery and
     // active links alone. Use bonds only to check link state, never as results.
-    private static boolean idle(Context context, BluetoothAdapter adapter) {
+    static boolean idle(Context context, BluetoothAdapter adapter) {
         if (!adapter.isEnabled()
                 || adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
                 || adapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_DISCONNECTED)

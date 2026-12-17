@@ -1136,6 +1136,9 @@ public final class MainActivity extends Activity {
             LocationLink.start(this);
         else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
+        else if (request == BluetoothLink.ADVERTISE_PERMISSION && results.length > 0
+                && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
+            bluetooth.advertisePermissionGranted();
     }
 
     @Override
