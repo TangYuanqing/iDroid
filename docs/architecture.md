@@ -254,6 +254,41 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
   the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
 
+### Bluetooth LE discovery
+
+On Android 12 or later with BLE, choose **Settings → Hardware and permissions →
+Bluetooth LE discovery**, grant **Nearby devices**, turn on Android Bluetooth and
+restart the iPhone guest. It is off by default. The host adapter must be on at
+boot. Turning the option off stops sharing results, and the next boot restores
+the idle VM path. The guest never changes Android's Bluetooth switch.
+
+With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
+IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
+The stock daemon still handles the apps and their permissions. On this build
+removing Inquiry and Inquiry Cancel from the controller's command bitmap
+also stops LE setup. The controller completes those timers with no Classic
+results. Only LE scan requests reach Android.
+
+The panel accepts one connection per scan on a private Unix sequenced-packet
+socket. Both ends check the peer UID. Each packet holds six address bytes in
+network order, address type, connectable flag, signed RSSI and up to 62 bytes
+of legacy advertising and scan response data. Android 12–14 lacks a public
+address-type API, so these releases use the public-address encoding. The
+controller validates the fields and constructs HCI events locally.
+
+To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
+Bluetooth in iOS and start a CoreBluetooth scan from a button. Expect
+`poweredOn` and, with nearby advertisers, `didDiscoverPeripheral` callbacks.
+The Settings list shows only eligible accessories. Android can filter some
+beacons under `neverForLocation`. There is no pairing, connection, GATT or
+audio support.
+
+The same HCI enable request occurs at startup and while idle. To limit radio
+use, the panel serves a request only within two seconds of user input after
+the Home Screen is ready. It ignores requests shorter than 350 ms and allows
+one scan of up to ten seconds per ten seconds. Losing focus or ending the
+request stops the scan. A delayed or unattended app scan may return no results.
+
 ## Guest networking
 
 Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`

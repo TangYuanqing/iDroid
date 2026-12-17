@@ -220,6 +220,9 @@
     <string name="location_access">Android konum izni</string>
     <string name="location_allowed">İzin verildi. Konuk sistemde de her uygulamaya ayrı ayrı izin vermeniz gerekir.</string>
     <string name="location_denied">Kapalı. Konumunuzu Harita\'da kullanmak için İzinler → Konum bölümünü açıp iDroid\'i kullanırken konumunuza erişilmesine izin verin.</string>
+    <string name="settings_ble">Bluetooth LE cihazlarını bul</string>
+    <string name="settings_ble_detail">Deneysel · iDroid ön plandayken iOS yakındaki cihazları her seferinde en fazla 10 saniye tarayabilir. Yalnızca cihazları bulur. Android’de Bluetooth’u açıp iOS’u yeniden başlatın.</string>
+    <string name="settings_ble_denied">Android ayarlarında Yakındaki cihazlar iznini verin, ardından buraya dönüp cihaz bulmayı açın.</string>
     <string name="settings_camera">iPhone kamerası</string>
     <string name="settings_camera_detail">Kameraya ihtiyacınız olmadığında belleği ve GPU kullanımını azaltmak için kapatın. Bir sonraki iOS başlatmasında etkili olur.</string>
     <string name="camera_permission_off">Android\'de iDroid uygulamasının ayarlarından kamera erişimine izin verin.</string>

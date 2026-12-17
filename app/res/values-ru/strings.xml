@@ -198,6 +198,9 @@
     <string name="location_access">Доступ к геолокации Android</string>
     <string name="location_allowed">Разрешён. Каждому приложению также требуется разрешение в гостевой системе.</string>
     <string name="location_denied">Выкл. Чтобы использовать геолокацию в Картах, откройте «Разрешения» → «Местоположение» и разрешите доступ во время использования iDroid.</string>
+    <string name="settings_ble">Поиск устройств Bluetooth LE</string>
+    <string name="settings_ble_detail">Экспериментально · Разрешить iOS искать устройства поблизости до 10 секунд за раз, пока iDroid на переднем плане. Только поиск. Включите Bluetooth в Android и перезапустите iOS.</string>
+    <string name="settings_ble_denied">Разрешите доступ к устройствам поблизости в настройках Android, затем вернитесь сюда и включите поиск.</string>
     <string name="settings_camera">Камера iPhone</string>
     <string name="settings_camera_detail">Выключите, чтобы снизить расход памяти и нагрузку на GPU, когда камера не нужна. Вступит в силу при следующем запуске iOS.</string>
     <string name="camera_permission_off">Разрешите доступ к камере в настройках приложения iDroid в Android.</string>

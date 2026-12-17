@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private MicLink mic;
+    private BluetoothLink bluetooth;
     private MotionLink motionLink;
     private AudioLink sound;
     private CameraLink camera;
@@ -784,6 +785,7 @@ public final class MainActivity extends Activity {
         super.onPictureInPictureModeChanged(small, config);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
+        updateBluetooth(resumed && hasWindowFocus() && !small);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
@@ -839,6 +841,20 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        if (bluetooth != null) bluetooth.input();
+    }
+
+    private void updateBluetooth(boolean foreground) {
+        if (foreground && bluetooth == null) bluetooth = BluetoothLink.open(this);
+        if (!foreground && bluetooth != null) {
+            bluetooth.close();
+            bluetooth = null;
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (!isFinishing() && (AppLanguage.needsRefresh(this)
@@ -851,6 +867,7 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        updateBluetooth(hasWindowFocus() && !isInPictureInPictureMode());
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
@@ -875,6 +892,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        updateBluetooth(false);
         returnKey.cancel();
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
@@ -903,6 +921,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
+        updateBluetooth(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);

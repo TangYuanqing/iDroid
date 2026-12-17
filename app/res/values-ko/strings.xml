@@ -230,6 +230,9 @@
     <string name="location_access">Android 위치 권한</string>
     <string name="location_allowed">허용됨. 게스트에서도 각 앱에 권한을 허용해야 합니다.</string>
     <string name="location_denied">허용 안 됨. 지도에서 내 위치를 사용하려면 여기를 탭한 후 권한 → 위치에서 iDroid 사용 중에만 허용하세요.</string>
+    <string name="settings_ble">Bluetooth LE 기기 검색</string>
+    <string name="settings_ble_detail">실험 기능 · iDroid가 화면에 표시되는 동안 iOS가 주변 기기를 한 번에 최대 10초간 검색하도록 허용합니다. 검색만 지원합니다. Android에서 블루투스를 켠 후 iOS를 재시동하세요.</string>
+    <string name="settings_ble_denied">Android 설정에서 주변 기기 권한을 허용한 후 여기로 돌아와 기기 검색을 켜세요.</string>
     <string name="settings_camera">iPhone 카메라</string>
     <string name="settings_camera_detail">카메라가 필요 없으면 꺼서 메모리와 GPU 사용량을 줄이세요. iOS를 다음에 시작할 때 적용됩니다.</string>
     <string name="camera_permission_off">Android의 iDroid 앱 설정에서 카메라 권한을 허용하세요.</string>
