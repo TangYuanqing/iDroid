@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.Manifest;
+import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
@@ -29,10 +30,8 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 
-/** Foreground BLE discovery only. Each connection from the virtual controller
- * requests one short scan. No commands go to Android's Bluetooth controller. */
+/** Foreground BLE discovery only. No commands go to Android's controller. */
 final class BluetoothLink {
-    static final String ENABLED = "bluetoothDiscovery";
     private static final String TAG = "iDroidBluetooth";
     // The rate limit survives a temporary loss of focus.
     private static final BluetoothDiscovery discovery = new BluetoothDiscovery();
@@ -53,44 +52,47 @@ final class BluetoothLink {
                 && c.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
     }
 
-    static boolean enabled(Context c) {
-        return c.getSharedPreferences("panel", 0).getBoolean(ENABLED, false) && permitted(c);
-    }
-
-    private static BluetoothLeScanner scanner(Context c) {
-        if (!enabled(c)) return null;
+    static BluetoothAdapter adapter(Context c) {
+        if (!permitted(c)) return null;
         try {
             BluetoothManager manager = c.getSystemService(BluetoothManager.class);
-            BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+            return manager == null ? null : manager.getAdapter();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    static BluetoothLeScanner scanner(Context c) {
+        try {
+            BluetoothAdapter adapter = adapter(c);
             return adapter != null && adapter.isEnabled() ? adapter.getBluetoothLeScanner() : null;
         } catch (RuntimeException e) {
             return null;  // permission revoked, or the Bluetooth service stopped
         }
     }
 
-    static boolean available(Context c) {
-        return scanner(c) != null;
-    }
-
-    static BluetoothLink open(Context c) {
-        if (!enabled(c) || Device.current(c) != Device.PHONE) return null;
+    static BluetoothLink open(Activity c, Runnable powerOn) {
+        if (!supported(c) || Device.current(c) != Device.PHONE) return null;
         try {
-            return new BluetoothLink(c.getApplicationContext());
+            return new BluetoothLink(c, powerOn);
         } catch (ErrnoException | IOException | RuntimeException e) {
             Log.w(TAG, "BLE link unavailable");
             return null;
         }
     }
 
-    private final Context app;
+    private final Activity activity;
+    private final Runnable powerOn;
     private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
     private final LocalServerSocket listener;
     private volatile boolean closed;
     private LocalSocket current;
+    private boolean awaitingAccess;
 
-    private BluetoothLink(Context app) throws IOException, ErrnoException {
-        this.app = app;
-        File path = path(app);
+    private BluetoothLink(Activity activity, Runnable powerOn) throws IOException, ErrnoException {
+        this.activity = activity;
+        this.powerOn = powerOn;
+        File path = path(activity);
         try {
             StructStat st = Os.lstat(path.getPath());
             if (!OsConstants.S_ISSOCK(st.st_mode) || st.st_uid != android.os.Process.myUid() || !path.delete())
@@ -116,12 +118,37 @@ final class BluetoothLink {
     synchronized void close() {
         closed = true;
         discovery.pause();
+        notifyAll();
         shutdown(bound.getFileDescriptor());
         if (current != null) shutdown(current.getFileDescriptor());
     }
 
     void input() {
         discovery.input(SystemClock.elapsedRealtime());
+    }
+
+    // Let the controller queue its scan while Android asks for access.
+    // The socket worker remains idle until the panel has focus again.
+    synchronized void accessResult(boolean allowed) {
+        if (!awaitingAccess || closed) return;
+        if (allowed) input();
+        else discovery.pause();
+        awaitingAccess = false;
+        notifyAll();
+    }
+
+    private void requestAccess() {
+        synchronized (this) {
+            if (closed) return;
+            awaitingAccess = true;
+        }
+        activity.runOnUiThread(() -> { if (!closed) powerOn.run(); });
+        synchronized (this) {
+            while (!closed && awaitingAccess) {
+                try { wait(); }
+                catch (InterruptedException e) { close(); Thread.currentThread().interrupt(); }
+            }
+        }
     }
 
     private void serve() {
@@ -134,7 +161,7 @@ final class BluetoothLink {
                         current = peer;
                     }
                     if (peer.getPeerCredentials().getUid() == android.os.Process.myUid())
-                        scan(peer.getFileDescriptor());
+                        handle(peer.getFileDescriptor());
                 } catch (ErrnoException | IOException | RuntimeException e) {
                     if (!closed) Log.w(TAG, "BLE scan unavailable");
                 } finally {
@@ -149,17 +176,26 @@ final class BluetoothLink {
         }
     }
 
-    private void scan(FileDescriptor fd) throws ErrnoException {
+    private void handle(FileDescriptor fd) throws ErrnoException, IOException {
         long request = SystemClock.elapsedRealtime();
-        if (!HomeReady.isSince(app, 0)) return;
+        if (!HomeReady.isSince(activity, 0)) return;
         StructPollfd p = new StructPollfd();
         p.fd = fd;
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
-        // Drop short-lived filter changes before consuming the gesture.
-        if (Os.poll(fds, 350) != 0 || closed || !discovery.reserve(request)) return;
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-        BluetoothLeScanner scanner = scanner(app);
+        // Only an opening controller sends 'P'. A scan is a connection held
+        // open with no input. Discard short filter changes without a prompt.
+        if (Os.poll(fds, 350) != 0) {
+            byte[] msg = new byte[2];
+            if (!closed && (p.revents & OsConstants.POLLIN) != 0
+                    && Os.read(fd, msg, 0, msg.length) == 1 && msg[0] == 'P' && discovery.recent(request)
+                    && scanner(activity) == null)
+                requestAccess();
+            return;
+        }
+        if (closed || !discovery.reserve(request)) return;
+        BluetoothLeScanner scanner = scanner(activity);
         if (scanner == null || closed) return;
         class Reports extends ScanCallback {
             volatile boolean stopped;

@@ -83,6 +83,15 @@ int main() {
   int rx = open_endpoint(false, O_RDONLY | O_NONBLOCK);
   assert(tx >= 0 && rx >= 0 && (fcntl(rx, F_GETFL) & O_NONBLOCK));
   assert(!(fcntl(tx, F_GETFL) & O_NONBLOCK));
+  auto power_on = [&] {
+    assert(ready(server));
+    int signal = accept(server, nullptr, nullptr);
+    uint8_t notice;
+    assert(signal >= 0 && ready(signal) && read(signal, &notice, 1) == 1 && notice == 'P');
+    assert(ready(signal) && read(signal, &notice, 1) == 0);
+    close(signal);
+  };
+  power_on();
   auto command = [&](unsigned op, const Bytes& params = {}, unsigned status = 0) {
     send_bytes(tx, {1, uint8_t(op), uint8_t(op >> 8), uint8_t(params.size())});
     if (!params.empty()) send_bytes(tx, params);
@@ -156,7 +165,9 @@ int main() {
   close(rx);
   tx = open_endpoint(true, O_WRONLY);
   rx = open_endpoint(false, O_RDONLY);
+  power_on();
   command(0x0c03);
+  assert(!ready(server, 25));  // a reset alone never asks for permission
   close(rx);
   close(tx);
   close(server);

@@ -29,7 +29,7 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private MicLink mic;
-    private BluetoothLink bluetooth;
+    private final BluetoothPower bluetooth = new BluetoothPower(this);
     private MotionLink motionLink;
     private AudioLink sound;
     private CameraLink camera;
@@ -327,6 +327,7 @@ public final class MainActivity extends Activity {
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
                 if (orientationLock != null) orientationLock.onHomeReady();
+                runOnUiThread(bluetooth::reconcile);
             });
         }
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
@@ -785,7 +786,7 @@ public final class MainActivity extends Activity {
         super.onPictureInPictureModeChanged(small, config);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
-        updateBluetooth(resumed && hasWindowFocus() && !small);
+        bluetooth.focus(resumed && hasWindowFocus() && !small);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
@@ -843,15 +844,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onUserInteraction() {
         super.onUserInteraction();
-        if (bluetooth != null) bluetooth.input();
-    }
-
-    private void updateBluetooth(boolean foreground) {
-        if (foreground && bluetooth == null) bluetooth = BluetoothLink.open(this);
-        if (!foreground && bluetooth != null) {
-            bluetooth.close();
-            bluetooth = null;
-        }
+        bluetooth.input();
     }
 
     @Override
@@ -867,7 +860,7 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
-        updateBluetooth(hasWindowFocus() && !isInPictureInPictureMode());
+        bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
@@ -892,7 +885,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
-        updateBluetooth(false);
+        bluetooth.focus(false);
         returnKey.cancel();
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
@@ -921,7 +914,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
-        updateBluetooth(resumed && hasFocus && !isInPictureInPictureMode());
+        bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
@@ -1141,6 +1134,14 @@ public final class MainActivity extends Activity {
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         else if (request == LocationLink.REQUEST && Device.current(this).ios())
             LocationLink.start(this);
+        else if (request == BluetoothPower.PERMISSION)
+            bluetooth.permissionResult(results.length > 0);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == BluetoothPower.ENABLE) bluetooth.enableResult(result == RESULT_OK);
     }
 
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */
@@ -1229,6 +1230,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        bluetooth.stop();
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);

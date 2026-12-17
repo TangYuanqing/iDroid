@@ -233,11 +233,9 @@
     <string name="settings_audio_effects">系统音效</string>
     <string name="settings_audio_effects_on">让客体音频走普通混音路径，使设备有机会应用系统音效（如杜比全景声 / 空间音频，视设备与耳机支持而定），可能提升音质；若发现铃声与振动不同步可关闭</string>
     <string name="settings_audio_effects_off">低延迟路径（默认），保持铃声与振动同步</string>
-    <string name="settings_ble">发现低功耗蓝牙设备</string>
-    <string name="settings_ble_detail">实验功能 · 打开 Android 蓝牙并重启 iOS 后生效。仅在前台操作后扫描，每次最多 10 秒，暂不支持连接。</string>
-    <string name="settings_ble_denied">请在 Android 设置中允许 iDroid 访问附近的设备，然后返回这里开启设备发现。</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
+    <string name="bluetooth_permission_off">要在 iOS 中发现蓝牙设备，请在 Android 的 iDroid 应用权限中允许访问「附近的设备」，然后在 iOS 中重新打开蓝牙。</string>
     <string name="camera_permission_off">请在 Android 的 iDroid 应用设置中允许使用相机。</string>
     <string name="camera_wide">优先使用超广角</string>
     <string name="camera_wide_detail">下次打开 iPhone 后置相机时使用最广视角。iOS 中的变焦标签保持不变。</string>

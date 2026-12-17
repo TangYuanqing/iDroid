@@ -65,7 +65,6 @@ public final class SettingsActivity extends Activity {
     private boolean showDesktopSetup;
     private boolean resumedOnce;
     private boolean micEnabled;
-    private boolean bleEnabled;
     private boolean restartingMac;
     private boolean animateNextRender = true;
     private android.animation.ValueAnimator revealAnim;
@@ -81,7 +80,6 @@ public final class SettingsActivity extends Activity {
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
-    private static final int REQUEST_BLE = 38;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
     private TextView lanDetail, locationDetail;
     private DisplayManager displayManager;
@@ -147,7 +145,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || bleEnabled != BluetoothLink.enabled(this))) render();
+                && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -441,17 +439,6 @@ public final class SettingsActivity extends Activity {
         if (request == REQUEST_LAN && results.length > 0) {
             getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
             if (lanDetail != null) lanDetail.setText(lanSummary());
-        } else if (request == REQUEST_BLE) {
-            boolean granted = results.length > 0 && BluetoothLink.permitted(this);
-            getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean(BluetoothLink.ENABLED, granted).apply();
-            render();
-            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
-                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.BLUETOOTH_SCAN)
-                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.BLUETOOTH_CONNECT)) {
-                Dialogs.builder(this).setTitle(R.string.settings_ble).setMessage(R.string.settings_ble_denied)
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.settings_title, (dialog, which) -> appPermissions()).show();
-            }
         } else if (request == MicLink.REQUEST) {
             boolean granted = results.length > 0 &&
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -1084,10 +1071,6 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.mic_input,
                         "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
-                if (BluetoothLink.supported(this))
-                    indexSetting(R.string.settings_ble,
-                            "bluetooth ble nearby devices discovery 蓝牙 低功耗 附近的设备", Page.HARDWARE,
-                            R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_audio_effects,
                         "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1593,19 +1576,6 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
-            if (BluetoothLink.supported(this)) {
-                bleEnabled = BluetoothLink.enabled(this);
-                ui.switchRow(g, getString(R.string.settings_ble), getString(R.string.settings_ble_detail),
-                        bleEnabled, (button, checked) -> {
-                            if (checked && !BluetoothLink.permitted(this)) {
-                                requestPermissions(new String[]{android.Manifest.permission.BLUETOOTH_SCAN,
-                                        android.Manifest.permission.BLUETOOTH_CONNECT}, REQUEST_BLE);
-                                return;
-                            }
-                            prefs.edit().putBoolean(BluetoothLink.ENABLED, checked).apply();
-                            bleEnabled = checked;
-                        });
-            }
             boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
                     getString(on ? R.string.settings_audio_effects_on

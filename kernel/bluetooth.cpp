@@ -231,9 +231,9 @@ struct Controller {
   bool discovering() const { return scanning && meta_events && reports; }
 };
 
-// One connection per scan. A closing peer is the end of the scan, not
-// permission to start another one. Android never sends HCI commands.
-int begin_scan() {
+// One connection for the power-on notice, then one per scan. A closing peer
+// ends a scan. Android never sends HCI commands.
+int connect_panel() {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (!socket_path || strlen(socket_path) >= sizeof addr.sun_path) return -1;
@@ -312,6 +312,14 @@ void* serve(void* opaque) {
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
+  // On 24B156 Settings off resets and closes the transport. A subsequent
+  // power-on opens it afresh. Ordinary scan/filter changes must never bring
+  // up Android's permission UI. The panel also ignores this notice at boot.
+  int power = connect_panel();
+  if (power >= 0) {
+    send(power, "P", 1, MSG_NOSIGNAL);
+    close(power);
+  }
   int scan = -1;
   uint8_t packet[259];
   size_t have = 0;
@@ -358,7 +366,7 @@ void* serve(void* opaque) {
     if (!send_event(events, event, size)) break;
     if (active != state.discovering()) {
       if (scan >= 0) close(scan);
-      scan = state.discovering() ? begin_scan() : -1;
+      scan = state.discovering() ? connect_panel() : -1;
     }
     have = 0;
   }
