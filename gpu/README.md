@@ -604,6 +604,13 @@ original stores before the next load. The initial zero clear, subpass ordering
 and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, stand-in or copy-out resolves,
 `StoreAndMultisampleResolve` and layered rendering keep their stores. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
+When the decoder can bound every draw by the union of its scissors, both
+dynamic rendering and render pass objects can clip a scratch colour clear to
+that area. This requires a final discard of the scratch colours, a load for
+every retained colour, one sample, and no resolve, depth or stencil attachment.
+The area expands to tile boundaries. A visible clear, late store change or
+interruption keeps full coverage of the clear.
+
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
 `gpu/patches/metal2vulkan` makes five optional features per-device instead of part of the
@@ -679,16 +686,28 @@ instances' and triangles' writes. Core Animation clears, fills and blits a path'
 coverage with instanced strips that read it in place: drawn whole, their instances
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
-The restart is left out when the previous draw in the same rendering instance
-was itself split and fetched every colour the new draw fetches. A draw recorded
-whole, such as a single triangle, can follow either kind of fetch draw under
-the same colour rule. The GPU host counts skipped restarts in `reims-vgpu: passes over`.
+The restart is left out where the draw before, in the same rendering instance,
+was itself a split draw that fetched all the colours this one fetches.
+The in-pass barrier orders the first piece just as it orders later pieces.
+The `reims-vgpu: passes over` line in the GPU host's log counts skipped
+restarts.
 
-For example, when a button is pressed, Core Animation fetches colour 0 to
-populate colour 1, then fetches both. On Adreno 750, an in-pass barrier alone
-can leave the first read of colour 1 stale, hiding the Back arrow in Settings.
-Restarting when the draw starts fetching colour 1 makes the write visible.
-Further draws fetching the same colours or a subset use the in-pass barrier.
+After the first split, a 4 × 8 grid tracks the union of the scissors of
+intervening ordinary colour draws. A later split can skip the restart when
+it shares no grid cell with those draws. Their cells stay marked across
+disjoint splits. A possible overlap or an untracked draw requires a restart.
+The new split must also fetch only colours the preceding split fetched.
+Each piece still has its original in-pass barrier.
+
+An eligible fetch recorded whole, such as a single triangle, still restarts
+after an ordinary draw, even across a disjoint split. On the Adreno 750 the
+in-pass barrier alone does not always show it what that draw wrote.
+
+Both split and whole draws restart when they begin fetching another colour.
+For example, Core Animation fetches colour 0 to populate colour 1, then
+fetches both. On Adreno 750, the in-pass barrier alone can leave the first
+read of colour 1 stale, hiding the Back arrow in Settings.
+
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the
