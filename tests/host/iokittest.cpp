@@ -53,12 +53,17 @@ namespace idroid {
 
 char g_exe_path[1024] = {};
 
+// No thread starts unless a test asks for them: the last body asked for is kept, for a test to
+// run it itself.
 static int g_thread_spawns = 0;
 static bool g_run_host_threads = false;
+static void* (*g_thread_body)(void*) = nullptr;
 int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   ++g_thread_spawns;
+  g_thread_body = fn;
   if (g_run_host_threads) return pthread_create(thread, attr, fn, arg);
-  // Give the caller a thread it can detach, but leave swaps queued for inspection.
+  // Give the caller a thread it can detach, but leave swaps queued for inspection: a test runs
+  // the body itself where it wants it run.
   return pthread_create(thread, attr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
@@ -66,6 +71,11 @@ namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
   static unsigned used;
+  static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
+  if (size == sizeof frame_info_queue) {
+    *addr = reinterpret_cast<uint64_t>(frame_info_queue);
+    return 0;
+  }
   if (size != sizeof queues[0] || used == 2) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
@@ -108,7 +118,18 @@ int32_t self_pid() { return 4242; }
 
 namespace commpage {
 static int time_reads;
-uint64_t absolute_time() { ++time_reads; return 0; }
+// The guest's mach time: `now`, or the host's clock in its ticks where a test has times of
+// that clock made mach times.
+static uint64_t now;
+static bool follows_clock;
+uint64_t absolute_time() {
+  ++time_reads;
+  if (!follows_clock) return now;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec)) * kTimebaseDenom /
+         kTimebaseNumer;
+}
 }  // namespace commpage
 
 static constexpr uint32_t kSwapSurfBase = 100;
@@ -126,10 +147,12 @@ static bool g_swap_blocked = false;
 static bool g_swap_release = false;
 
 namespace gpu {
-bool available = false, excluded = false;
+bool available = false, excluded = false, hosted = false;
+static std::vector<Shown> shown_swaps;  // what the host's screen has shown, told once
 bool present() { return available; }
+bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
-bool kept_from_here() { return false; }
+bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 // Echo the first and last scalar and a short, unaligned structure. Deliberately
@@ -160,10 +183,22 @@ void event_signal(uint64_t name, uint64_t value) {
   }
   g_swap_test_cv.notify_all();
 }
-gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
+gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
+                                 uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t) { return false; }
+// The swaps shown, then a host with no display: the thread that carries them ends.
+int shown(int*, Shown* out, int max, uint32_t, unsigned) {
+  if (shown_swaps.empty()) return -2;
+  int n = 0;
+  for (; n < max && !shown_swaps.empty(); ++n) {
+    out[n] = shown_swaps.front();
+    shown_swaps.erase(shown_swaps.begin());
+  }
+  return n;
+}
+void frame_thread(bool) {}
 }  // namespace gpu
 
 static int g_changed_calls = 0;
@@ -323,7 +358,8 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace scaler {
-int32_t method(uint32_t, const std::string&) { return 0; }
+static int transfers;
+int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
@@ -828,6 +864,50 @@ static mig::ReplySpec call_method(uint64_t conn, uint32_t selector, const std::v
   mig::ReplySpec out;
   if (!iokit::serve(mig::Kobj::kIoConnect, rq, out)) out.ret = 0x7fffffff;
   return out;
+}
+
+static void test_scaler_host_fallbacks() {
+  constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr uint32_t event = 0x3001;
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleM2ScalerCSCDriver</string></dict>");
+  const auto node = ask_port(2873, mig::Kobj::kIoObject, 0, match);
+  const auto driver = node == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, 0));
+  expect("open CPU scaler fallback fixture", driver != ~0ull, 1);
+  if (driver == ~0ull) return;
+  auto call = [&](uint64_t scalar, const std::string& bytes, size_t count = 1) {
+    std::vector<uint64_t> scalars(count, 0);
+    if (!scalars.empty()) scalars.back() = scalar;
+    return call_method(driver, 1, scalars, bytes.data(), bytes.size(), 0).ret;
+  };
+  const int before = scaler::transfers;
+  std::string transfer(0x1b0, 0);
+  strcpy(g_exe_path, "/usr/libexec/backboardd");
+  expect("CPU-only backboardd", call(0, transfer), 0);
+  gpu::available = true;
+  expect("record-only backboardd stays on CPU", call(0, transfer), 0);
+  expect("record-only still rejects shared events", call(event, transfer), unsupported);
+  gpu::hosted = true;
+  expect("live Metal backboardd falls back", call(0, transfer), unsupported);
+  gpu::hosted = false;
+  expect("exited host allows event-free CPU transfer", call(0, transfer), 0);
+  expect("exited host still rejects shared events", call(event, transfer), unsupported);
+  expect("unsupported extended transfer", call(0, transfer + "more"), unsupported);
+  expect("event in final scalar slot", call(event, transfer, 16), unsupported);
+  expect("oversized scalar list rejected", call(0, transfer, 17), unsupported);
+  gpu::hosted = true;
+  gpu::excluded = true;
+  expect("excluded backboardd stays on CPU", call(0, transfer), 0);
+  gpu::excluded = false;
+  strcpy(g_exe_path, "/usr/libexec/backboardd-helper");
+  expect("only exact basename matches", call(0x4001, transfer), 0);
+  expect("scalar GPU event", call(event, transfer), unsupported);
+  memcpy(transfer.data() + 0x1ac, &event, 4);
+  expect("last in-band GPU event", call(0, transfer), unsupported);
+  expect("only supported requests reached CPU scaler", scaler::transfers - before, 5);
+  gpu::hosted = false;
+  gpu::available = false;
+  g_exe_path[0] = 0;
 }
 
 static void* alloc_guest_ool(size_t size) {
@@ -1459,6 +1539,34 @@ static void test_swap() {
   expect("invalid swap result", gpulink::swap_reply(true, released + 2) == Result::Unconfirmed, 1);
   for (uint64_t value = 1; value <= released; ++value)
     expect("acknowledged swap result", gpulink::swap_reply(true, value) == static_cast<Result>(value), 1);
+
+  // The swap asked of a host that may be from before its id and time (ask_swap): `answers` are
+  // the host's, in order, to the forms asked, w the whole request and p the one without them.
+  constexpr int32_t kRefused = static_cast<int32_t>(0xe00002c2), kLost = static_cast<int32_t>(0xe00002d8);
+  auto asked = [&](std::initializer_list<int32_t> answers, bool* plain, int32_t want, const char* forms) {
+    std::string got;
+    auto next = answers.begin();
+    const int32_t result = gpulink::ask_swap(
+        [&](bool whole) {
+          got += whole ? 'w' : 'p';
+          return next != answers.end() ? *next++ : -1;
+        },
+        kRefused, plain);
+    expect("swap asked: the result", result, want);
+    expect("swap asked: the forms it was asked in", got == forms ? 1 : 0, 1);
+  };
+  bool plain = false;
+  asked({0}, &plain, 0, "w");
+  expect("swap asked: a host that takes the whole request is asked nothing else", plain ? 1 : 0, 0);
+  asked({kLost}, &plain, kLost, "w");
+  expect("swap asked: a lost reply is not asked again in any form", plain ? 1 : 0, 0);
+  asked({kRefused, kRefused}, &plain, kRefused, "wp");
+  expect("swap asked: a request refused in both forms says nothing of the host", plain ? 1 : 0, 0);
+  asked({kRefused, 0}, &plain, 0, "wp");
+  expect("swap asked: a host that refuses the whole request takes it without the id and time", plain ? 1 : 0, 1);
+  asked({0}, &plain, 0, "p");
+  asked({kLost}, &plain, kLost, "p");
+  expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
@@ -1680,6 +1788,12 @@ int main() {
       {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
       {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
   });
+  Val scaler = Val::dictOf({
+      {"name", Val("AppleM2ScalerCSCDriver")}, {"class", Val("AppleM2ScalerCSCDriver")},
+      {"chain", Val::arrOf({Val("AppleM2ScalerCSCDriver"), Val("IOService")})},
+      {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -1687,7 +1801,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -1913,8 +2027,9 @@ int main() {
     expect("padded method reply with scalars", payload == want, 1);
   }
 
-  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
+  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {
     std::string inband(0x2d0, '\0');
+    memcpy(&inband[0], &requested, 8);  // timestamp 1: the presentation time asked for
     memcpy(&inband[0x98], ids, 20);
     if (dst) {
       memcpy(&inband[0x11c], dst, 16);
@@ -2192,6 +2307,161 @@ int main() {
            1);
   }
 
+  // The display's frame info (IOMobileFramebuffer's selectors 72 to 74 and notification 3):
+  // the times the swaps were on the glass, which QuartzCore's display timer keeps its beat by.
+  {
+    auto fbMethod = [&](uint32_t selector, std::initializer_list<uint64_t> in, uint32_t scalar_out,
+                        uint32_t inband_out, std::string* name = nullptr, std::vector<uint64_t>* scalars = nullptr) {
+      std::string req, pl;
+      put32(req, selector);
+      put32(req, static_cast<uint32_t>(in.size()));
+      for (uint64_t v : in) put64(req, v);
+      put32(req, 0);  // no struct input
+      put64(req, 0);  // ool_in
+      put64(req, 0);  // ool_in_size
+      put32(req, inband_out);
+      put32(req, scalar_out);
+      put64(req, 0);  // ool_addr
+      put64(req, 0);  // ool_out
+      int32_t ret = ask(2865, static_cast<uint32_t>(fb_conn), req, &pl, mig::Kobj::kIoConnect);
+      if (ret) return ret;
+      std::string bytes = inbandFrom(pl);
+      if (name) *name = std::string(bytes.c_str());
+      size_t at = 4 + ((bytes.size() + 3) & ~size_t{3});
+      if (scalars && at + 4 <= pl.size()) {
+        scalars->assign(u32At(pl, at), 0);
+        if (at + 4 + scalars->size() * 8 <= pl.size()) memcpy(scalars->data(), pl.data() + at + 4, scalars->size() * 8);
+      }
+      return ret;
+    };
+    const uint64_t interval = commpage::kFrequency / 60;
+    std::string name;
+    std::vector<uint64_t> told;
+
+    // Nothing tells when a swap was on the glass without the GPU's host: no value is named,
+    // and the compositor's timer runs free.
+    expect("frame info: asked of a display no host shows", fbMethod(74, {0}, 2, 0x40, &name, &told), 0);
+    expect("frame info: no value without a host", told.size() == 2 && told[0] == 0 && name.empty() ? 1 : 0, 1);
+    expect("frame info: no queue without a host",
+           hid_request(2863, mig::Kobj::kIoConnect, fb_conn, 3).ret, static_cast<int32_t>(0xe00002c7));
+
+    gpu::hosted = true;
+    expect("frame info: the first value", fbMethod(74, {0}, 2, 0x40, &name, &told), 0);
+    expect("frame info: two values, by a data queue", told.size() == 2 && told[0] == 2 && told[1] == 1 ? 1 : 0, 1);
+    expect("frame info: value 0 is the presentation time", name == "Presentation_time" ? 1 : 0, 1);
+    expect("frame info: the second value", fbMethod(74, {1}, 2, 0x40, &name), 0);
+    expect("frame info: value 1 is the presentation asked for", name == "Requested_presentation" ? 1 : 0, 1);
+    expect("frame info: no third value", fbMethod(74, {2}, 2, 0x40), static_cast<int32_t>(0xe00002c2));
+
+    // As the framework sets it up: the queue's port and memory, the values wanted, then on.
+    auto port = hid_request(2818, mig::Kobj::kIoConnect, fb_conn, 3);
+    auto mapped = hid_request(2863, mig::Kobj::kIoConnect, fb_conn, 3);
+    uint64_t addr = 0, size = 0;
+    if (mapped.payload.size() >= 16) {
+      memcpy(&addr, mapped.payload.data(), 8);
+      memcpy(&size, mapped.payload.data() + 8, 8);
+    }
+    expect("frame info: the queue's port and memory", port.ret == 0 && mapped.ret == 0 && addr && size == 0x4000 ? 1 : 0, 1);
+    const uint32_t* queue = reinterpret_cast<const uint32_t*>(addr);
+    if (!queue) return 1;
+    expect("frame info: an empty queue of its size", queue[0] == 0x4000 - 12 - 28 && queue[1] == queue[2] ? 1 : 0, 1);
+    // The next entry of the queue, as the framework reads one: its size, then 64-bit words.
+    uint32_t read_to = queue[2];
+    std::vector<uint64_t> words;
+    auto report = [&]() {
+      words.clear();
+      if (queue[2] == read_to) return false;
+      uint32_t bytes = 0;
+      const uint8_t* entry = reinterpret_cast<const uint8_t*>(queue + 3) + read_to;
+      memcpy(&bytes, entry, 4);
+      words.assign(bytes / 8, 0);
+      memcpy(words.data(), entry + 4, bytes);
+      read_to += 4 + bytes;
+      return true;
+    };
+    const uint32_t off_ids[5] = {20, 7, 0, 0, 0};
+    commpage::now = 100 * interval + 5;
+    expect("frame info: a swap before it is on", sendSwap(off_ids, zero_dst, 1, 1), 0);
+    expect("frame info: nothing told while off", report() ? 1 : 0, 0);
+
+    const int spawned = g_thread_spawns;
+    expect("frame info: the values wanted", fbMethod(73, {3, 3}, 0, 0), 0);
+    expect("frame info: on", fbMethod(72, {0x1000, 0x2000, 3, 0}, 0, 0), 0);
+    expect("frame info: a thread carries the host's reports", g_thread_spawns, spawned + 1);
+    void* (*carry)(void*) = g_thread_body;
+    if (!carry) return 1;
+
+    // A swap the host does not show (the panel link carries it) is told of at once, at the
+    // last beat of a clock from mach time 0: the timer stays where it runs with no report.
+    const uint32_t first_ids[5] = {21, 7, 0, 0, 0};
+    expect("frame info: a swap the panel link carries", sendSwap(first_ids, zero_dst, 1, 101 * interval), 0);
+    expect("frame info: told of at once", report() ? 1 : 0, 1);
+    expect("frame info: the report's values and swap", words.size() == 4 && words[0] == 3 && words[1] == 21 ? 1 : 0, 1);
+    expect("frame info: at the last beat from time 0", words.size() == 4 && words[2] == 100 * interval ? 1 : 0, 1);
+    expect("frame info: what the swap asked for", words.size() == 4 && words[3] == 101 * interval ? 1 : 0, 1);
+
+    // Swaps the host's screen has shown are told of with the screen's times, each less the lead
+    // its compositor took the frame by: the beat falls where the compositor takes a frame.
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t start_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) -
+                              2000000000ull;
+    auto ticks = [](uint64_t ns) { return ns * commpage::kTimebaseDenom / commpage::kTimebaseNumer; };
+    // `count` swaps from `swap` on, a refresh apart on the glass, each taken `lead_ns` before:
+    // how many were told of `off_ns` before their time on the glass (the clock is read twice to
+    // make a mach time of one of its own, so by up to the time between the two reads after).
+    uint32_t frame = 0;
+    auto shows = [&](uint32_t swap, uint32_t count, uint64_t lead_ns, uint64_t off_ns) {
+      for (uint32_t i = 0; i < count; ++i)
+        gpu::shown_swaps.push_back({swap + i, start_ns + (frame + i) * 16666667ull, lead_ns});
+      carry(nullptr);
+      int32_t right = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t want = ticks(start_ns + (frame + i) * 16666667ull - off_ns);
+        right += report() && words.size() == 3 && words[0] == 1 && words[1] == swap + i && words[2] >= want &&
+                 words[2] - want < ticks(200000);
+      }
+      frame += count;
+      return right;
+    };
+    commpage::follows_clock = true;
+    expect("frame info: swaps the screen showed, at their times less the lead", shows(22, 15, 10000000, 10000000), 15);
+    // The lead wobbles with the compositor's wake: under a sixteenth of a refresh it is not
+    // followed, so the beat stays as steady as the panel's own times; past that it is.
+    expect("frame info: a lead that wobbles is not followed", shows(37, 15, 10500000, 10000000), 15);
+    expect("frame info: a lead that moved is, once most frames have it", shows(52, 7, 12000000, 10000000), 7);
+    expect("frame info: the frame it is followed at", shows(59, 1, 12000000, 12000000), 1);
+    expect("frame info: and from then on", shows(60, 7, 12000000, 12000000), 7);
+
+    // A time the lead would put after now is told as now (QuartzCore takes none yet to come),
+    // and no time goes back.
+    commpage::follows_clock = false;
+    commpage::now = ticks(start_ns + 10000000000ull);
+    gpu::shown_swaps = {{70, start_ns + 5000000000ull, 12000000}, {71, start_ns, 12000000}};
+    {
+      // The stub's clock stands still while the host's runs: 5 s after the start is yet to come.
+      carry(nullptr);
+      expect("frame info: no time yet to come", report() && words.size() == 3 && words[2] == commpage::now ? 1 : 0, 1);
+      expect("frame info: no time before the last", report() && words.size() == 3 && words[2] == commpage::now ? 1 : 0, 1);
+    }
+
+    // A swap whose time nothing tells keeps the beat the times before it set.
+    const uint64_t last = commpage::now;
+    gpu::shown_swaps = {{72, 0, 0}};
+    commpage::now = last + 3 * interval + 7;
+    carry(nullptr);
+    expect("frame info: a swap with no time, on the beat kept",
+           report() && words.size() == 3 && words[1] == 72 && words[2] == last + 3 * interval ? 1 : 0, 1);
+
+    // Off: nothing more is told.
+    expect("frame info: off", fbMethod(72, {0, 0, 3, 0}, 0, 0), 0);
+    const uint32_t last_ids[5] = {28, 7, 0, 0, 0};
+    expect("frame info: a swap after it is off", sendSwap(last_ids, zero_dst, 1, 1), 0);
+    expect("frame info: nothing told once off", report() ? 1 : 0, 0);
+    gpu::hosted = false;
+    commpage::now = 0;
+  }
+
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).
   auto checkStr = [&](const char* what, const std::string& got, const std::string& want) {
     if (got != want) {
@@ -2320,9 +2590,7 @@ int main() {
             ipc::kobject_of(surf_opened.ports[0], &surf_conn) != mig::Kobj::kNone) ? 0 : 1,
            0);
 
-    auto sendCreate = [&](const Val& dict) {
-      std::string inband("\xd3\x00\x00\x00", 4);
-      encode(dict, true, inband);
+    auto sendSerialized = [&](const std::string& inband) {
       std::string req;
       put32(req, 0);  // selector 0: create
       put32(req, 0);  // 0 input scalars
@@ -2336,6 +2604,11 @@ int main() {
       put64(req, 0);  // ool_addr
       put64(req, 0);  // ool_out
       return ask(2865, static_cast<uint32_t>(surf_conn), req, nullptr, mig::Kobj::kIoConnect);
+    };
+    auto sendCreate = [&](const Val& dict) {
+      std::string inband("\xd3\x00\x00\x00", 4);
+      encode(dict, true, inband);
+      return sendSerialized(inband);
     };
 
     iosurface::g_surface_create_calls = 0;
@@ -2535,8 +2808,23 @@ int main() {
     }
     expect("surface_props rejects negative/out-of-range extended pixel counts",
            all_bad_rejected && iosurface::g_surface_create_calls == calls_before ? 1 : 0, 1);
+
+    auto xml = [](const char* margin) {
+      return std::string("<dict><key>IOSurfaceWidth</key><real>64.0</real>"
+                         "<key>IOSurfacePlaneInfo</key><array><dict>"
+                         "<key>IOSurfacePlaneExtendedPixelsOnLeft</key>") + margin +
+             "</dict></array></dict>";
+    };
+    expect("XML real dimensions and margins parse like binary doubles",
+           !sendSerialized(xml("<real> 4.0 </real>")) && iosurface::g_last_surface_props.width == 64 &&
+               iosurface::g_last_surface_props.planes[0].ext_left == 4, 1);
+    expect("XML negative margin rejected", sendSerialized(xml("<real>-0.5</real>")), kIOReturnBadArgument);
+    expect("XML malformed real rejected", sendSerialized(xml("<real>4px</real>")), kIOReturnBadArgument);
+    expect("XML numeric string stays a string",
+           !sendSerialized(xml("<string>4.0</string>")) && !iosurface::g_last_surface_props.planes[0].ext_left, 1);
   }
 
+  test_scaler_host_fallbacks();
   test_package_service(root);
 
   std::string rm = std::string("rm -rf ") + root;
