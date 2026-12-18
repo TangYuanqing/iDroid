@@ -28,11 +28,13 @@ import java.util.Map;
 /** A single foreground BR/EDR inquiry, scoped to the guest's open socket. */
 final class BluetoothInquiry extends BroadcastReceiver {
     private final FileDescriptor fd;
+    private final BluetoothDiscovery.AudioPeers<BluetoothDevice> audio;
     private final Map<BluetoothDevice, Integer> found = new HashMap<>();
     private volatile boolean started, stopped, finished;
 
-    private BluetoothInquiry(FileDescriptor fd) {
+    private BluetoothInquiry(FileDescriptor fd, BluetoothDiscovery.AudioPeers<BluetoothDevice> audio) {
         this.fd = fd;
+        this.audio = audio;
     }
 
     // Discovery occupies the shared radio. Leave an existing discovery and
@@ -54,10 +56,11 @@ final class BluetoothInquiry extends BroadcastReceiver {
         return !adapter.isDiscovering();
     }
 
-    static void scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry) throws ErrnoException {
+    static void scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry,
+                     BluetoothDiscovery.AudioPeers<BluetoothDevice> audio) throws ErrnoException {
         BluetoothAdapter adapter = BluetoothLink.adapter(context);
         if (adapter == null) return;
-        BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd);
+        BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd, audio);
         IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
         filter.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
         filter.addAction(BluetoothDevice.ACTION_CLASS_CHANGED);
@@ -126,8 +129,10 @@ final class BluetoothInquiry extends BroadcastReceiver {
             if (cls == null || name == null) return;
             byte[] packet = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
                     deviceClass(cls), rssi, name);
-            if (packet != null && !stopped && Os.write(fd, packet, 0, packet.length) == packet.length)
+            if (packet != null && !stopped && Os.write(fd, packet, 0, packet.length) == packet.length) {
                 found.put(device, null);
+                audio.report(packet, device, SystemClock.elapsedRealtime());
+            }
         } catch (ErrnoException | IOException | RuntimeException ignored) {
             // Permission revoked, late callback or full socket. Never log the device.
         }

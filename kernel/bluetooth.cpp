@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <mutex>
 #include <utility>
 
@@ -92,10 +93,11 @@ struct Controller {
       case 0x1002:  // Supported Commands (Vol 4 E, 6.27)
         if (required(0)) {
           // 24B156 skips LE setup as well if Inquiry/Cancel are missing.
-          data[0] = 0x23;   // Inquiry, Inquiry Cancel, Disconnect
-          data[1] = 0x0f;   // inbound connection and link key replies
-          data[2] = 0x88;   // Remote Name Request, Read Remote Version
-          data[5] = 0xc0;   // Set Event Mask, Reset
+          data[0] = 0xb3;   // Inquiry, Create Connection, their cancels and Disconnect
+          data[1] = 0x4f;   // inbound, link key replies, change packet type
+          data[2] = 0xa8;   // remote name, supported features and version
+          data[4] = 0x80;   // Role Discovery
+          data[5] = 0xc4;   // Write Link Policy Settings, Set Event Mask, Reset
           data[7] = 0xc3;   // local name and scan enable
           data[9] = 0x03;   // class of device
           data[10] = 0x60;  // flow control, host buffer size
@@ -252,8 +254,9 @@ struct Controller {
         break;
       case 0xfe29:  // 24B156's LE scan enable
         if (required(9)) {
-          if (p[0] > 1) status = 0x12;
-          else scanning = p[0];
+          // bluetoothd also resumes scanning with 0x19 after Classic SSP.
+          if (p[0] > 1 && p[0] != 0x19) status = 0x12;
+          else scanning = p[0] != 0;
         }
         break;
       case 0xfe37: required(12); break;  // low-power scan parameters
@@ -269,7 +272,7 @@ struct Controller {
   bool inquiring() const { return inquiry != never && results[inquiry_mode]; }
 };
 
-// Separate connections for power, each scan, the visibility offer and GATT.
+// Separate connections for power, each scan, Classic pairing and GATT.
 // A closing peer ends a scan. Android never sends HCI commands.
 int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   sockaddr_un addr{};
@@ -281,11 +284,13 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   ucred peer{};
   socklen_t size = sizeof peer;
   uint8_t request[8] = {uint8_t(notice)};
-  if (target) {
+  if (notice == 'C') {
+    std::reverse_copy(target, target + 6, request + 1);
+  } else if (target) {
     std::reverse_copy(target + 1, target + 7, request + 1);
     request[7] = target[0];
   }
-  ssize_t length = target ? 8 : 1;
+  ssize_t length = notice == 'C' ? 7 : target ? 8 : 1;
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
       (notice && send(fd, request, length, MSG_NOSIGNAL) != length)) {
@@ -389,16 +394,32 @@ bool send_event(int fd, const uint8_t* p, size_t n) {
   return k == static_cast<ssize_t>(n);
 }
 
-// Android has already authenticated this peer. Offer the new bond to the
-// guest via its ordinary incoming SSP flow (Core Vol 4 E, 7.1 and 7.7).
+// Wait for Android to authenticate a selected peer, or accept an incoming
+// bond. Both paths use guest SSP (Core Vol 4 E, 7.1, 7.2 and 7.7).
 // One short-lived virtual ACL handle (1) is reserved for that exchange.
 // No Android link key, passkey, HCI command or ACL data crosses the socket.
-struct Inbound {
-  enum Stage { Idle, Request, Key, Capability, Confirm, Verify, Disconnect } stage = Idle;
+struct ClassicPairing {
+  enum Stage { Idle, Paging, Request, Key, Capability, Confirm, Verify, Disconnect } stage = Idle;
   Clock::time_point deadline = never;
   uint8_t address[6]{}, name[248]{};
 
+  bool connected(int events) {
+    uint8_t up[] = {4, 3, 11, 0, 1,0, 0,0,0,0,0,0, 1,0};
+    memcpy(up + 6, address, 6);
+    uint8_t request[9] = {4, 0x17, 6};
+    memcpy(request + 3, address, 6);
+    stage = Key;
+    deadline = Clock::now() + std::chrono::seconds(30);
+    return send_event(events, up, sizeof up) && send_event(events, request, sizeof request);
+  }
+
   bool start(int events, const uint8_t* record, size_t n) {
+    if (stage == Paging) {
+      if (!std::equal(address, address + 6, std::make_reverse_iterator(record + 6))
+          || (record[7] & 31) != 4) return finish(events);
+      memcpy(name, record + 9, n - 9);
+      return connected(events);
+    }
     *this = {};
     std::reverse_copy(record, record + 6, address);
     memcpy(name, record + 9, n - 9);
@@ -410,12 +431,13 @@ struct Inbound {
     return send_event(events, request, sizeof request);
   }
 
-  bool finish(int events, bool verified = false) {
+  bool finish(int events, bool verified = false, uint8_t pageError = 0x05) {
     Stage previous = std::exchange(stage, Idle);
     deadline = never;
     if (previous == Idle) return true;
-    if (previous == Request) {
-      uint8_t rejected[] = {4, 3, 11, 0x0f, 0,0, 0,0,0,0,0,0, 1,0};
+    if (previous == Request || previous == Paging) {
+      uint8_t rejected[] = {4, 3, 11, pageError, 0,0, 0,0,0,0,0,0, 1,0};
+      if (previous == Request) rejected[3] = 0x0f;
       memcpy(rejected + 6, address, 6);
       return send_event(events, rejected, sizeof rejected);
     }
@@ -445,13 +467,14 @@ struct Inbound {
   }
 
   static bool handles(unsigned op) {
-    return op == 0x0406 || (op >= 0x0409 && op <= 0x040c) || op == 0x0419 ||
+    return op == 0x0406 || (op >= 0x0408 && op <= 0x040c) || op == 0x0419 ||
+           op == 0x040f || op == 0x041b || op == 0x041d || op == 0x0809 || op == 0x080d ||
            (op >= 0x042b && op <= 0x042d) || op == 0x0434;
   }
 
   bool command(int events, int panel, unsigned op, const uint8_t* p, unsigned n) {
     auto status = [&](uint8_t error) {
-      uint8_t reply[] = {4, 15, 4, error, 1, uint8_t(op), 4};
+      uint8_t reply[] = {4, 15, 4, error, 1, uint8_t(op), uint8_t(op >> 8)};
       return send_event(events, reply, sizeof reply);
     };
     if (op == 0x0406) {  // Disconnect
@@ -460,17 +483,43 @@ struct Inbound {
       return status(0) && finish(events);
     }
     bool matches = stage != Idle && n >= 6 && !memcmp(p, address, 6);
+    if (op == 0x0408) {  // Create Connection Cancel
+      uint8_t reply[13] = {4, 14, 10, 1, 8, 4};
+      if (n != 6) reply[6] = 0x12;
+      else {
+        memcpy(reply + 7, p, 6);
+        if (!matches || stage != Paging) reply[6] = 2;
+      }
+      return send_event(events, reply, sizeof reply) && (reply[6] || finish(events, false, 2));
+    }
+    // The temporary virtual link remains active as central. Android owns
+    // the role and power policy of the physical link.
+    if (op == 0x0809 || op == 0x080d) {
+      bool role = op == 0x0809;
+      uint8_t reply[] = {4, 14, uint8_t(role ? 7 : 6), 1, uint8_t(op), 8, 0, 1,0, 0};
+      if (n != (role ? 2u : 4u)) reply[6] = 0x12;
+      else if (stage < Key || p[0] != 1 || p[1]) reply[6] = 2;
+      return send_event(events, reply, 3 + reply[2]);
+    }
+    if (op == 0x040f || op == 0x041b || op == 0x041d) {
+      if (n != (op == 0x040f ? 4u : 2u)) return status(0x12);
+      if (stage < Key || p[0] != 1 || p[1]) return status(2);
+      if (!status(0)) return false;
+      if (op == 0x040f) {
+        uint8_t changed[] = {4, 29, 5, 0, 1,0, p[2],p[3]};
+        return send_event(events, changed, sizeof changed);
+      }
+      constexpr uint8_t features[] = {4, 11, 11, 0, 1,0, 0,0,0,0x40,0,0,9,0};
+      constexpr uint8_t version[] = {4, 12, 8, 0, 1,0, 9, 0xff,0xff, 0,0};
+      return op == 0x041b ? send_event(events, features, sizeof features)
+                          : send_event(events, version, sizeof version);
+    }
     if (op == 0x0409 || op == 0x040a) {  // Accept / Reject Connection Request
       if (n != 7 || (op == 0x0409 && p[6] > 1)) return status(0x12);
       if (!matches || stage != Request) return status(2);
       if (!status(0)) return false;
       if (op == 0x040a) return finish(events);
-      uint8_t connected[] = {4, 3, 11, 0, 1,0, 0,0,0,0,0,0, 1,0};
-      memcpy(connected + 6, address, 6);
-      uint8_t request[9] = {4, 0x17, 6};
-      memcpy(request + 3, address, 6);
-      stage = Key;
-      return send_event(events, connected, sizeof connected) && send_event(events, request, sizeof request);
+      return connected(events);
     }
     if (op == 0x0419) {  // Remote Name Request, including peers never seen in Inquiry
       if (n != 10) return status(0x12);
@@ -642,7 +691,7 @@ void* serve(void* opaque) {
   if (power >= 0) close(power);
   int scan = -1, inquiry = -1, visibility = -1;
   bool offered = false, waiting = false;
-  Inbound inbound;
+  ClassicPairing classic;
   Central central;
   auto end_offer = [&] {
     if (visibility >= 0) close(std::exchange(visibility, -1));
@@ -665,13 +714,13 @@ void* serve(void* opaque) {
         waiting = false;
       } else timeout = std::chrono::ceil<std::chrono::milliseconds>(state.inquiry - now).count();
     }
-    if (inbound.deadline != never) {
+    if (classic.deadline != never) {
       auto now = Clock::now();
-      if (now >= inbound.deadline) {
+      if (now >= classic.deadline) {
         end_offer();
-        if (!inbound.finish(events)) break;
+        if (!classic.finish(events)) break;
       } else {
-        int left = std::chrono::ceil<std::chrono::milliseconds>(inbound.deadline - now).count();
+        int left = std::chrono::ceil<std::chrono::milliseconds>(classic.deadline - now).count();
         if (timeout < 0 || left < timeout) timeout = left;
       }
     }
@@ -696,11 +745,13 @@ void* serve(void* opaque) {
         ssize_t n = recv(visibility, record, sizeof record, MSG_TRUNC);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n > 0 && !waiting && state.pairing && state.pairing_events &&
-            inbound.stage == Inbound::Idle && classic_record(record, n, 9)) {
-          if (!inbound.start(events, record, n)) break;
+            (classic.stage == ClassicPairing::Idle || classic.stage == ClassicPairing::Paging)
+            && classic_record(record, n, 9)) {
+          if (!classic.start(events, record, n)) break;
+          if (classic.stage == ClassicPairing::Idle) end_offer();
         } else {
           end_offer();
-          if (!inbound.finish(events, n == 1 && record[0] == 'Y' && Clock::now() < inbound.deadline)) break;
+          if (!classic.finish(events, n == 1 && record[0] == 'Y' && Clock::now() < classic.deadline)) break;
         }
       }
       if (fds[3].revents) {
@@ -738,7 +789,12 @@ void* serve(void* opaque) {
       if (have < 4) continue;
       if (packet[3] > 251 || (have >= 5 && packet[4])) break;
       if (have < 5u + packet[3]) continue;
-      if (!central.acl(events, packet)) break;
+      if (classic.stage >= ClassicPairing::Key && packet[1] == 1 && !(packet[2] & 15)) {
+        // bluetoothd can issue L2CAP information requests during SSP.
+        // Release its buffer even though this handle carries no profile.
+        constexpr uint8_t credit[] = {4, 19, 5, 1, 1, 0, 1, 0};
+        if (!send_event(events, credit, sizeof credit)) break;
+      } else if (!central.acl(events, packet)) break;
       have = 0;
       continue;
     }
@@ -746,8 +802,28 @@ void* serve(void* opaque) {
     if (have < 4 || have < 4u + packet[3]) continue;
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
-    if (op == 0x2043 || op == 0x200e || op == 0x041d || op == 0x2016 ||
-        (op == 0x0406 && packet[3] == 3 && packet[4] == 2 && !packet[5])) {
+    if (op == 0x0405) {  // Create Connection from the guest's Classic device row
+      uint8_t status[] = {4, 15, 4, 0, 1, 5, 4};
+      if (packet[3] != 13) status[3] = 0x12;
+      else if (classic.stage != ClassicPairing::Idle || !(state.page_scan & 2) ||
+               !state.pairing || !state.pairing_events) status[3] = 0x0c;
+      if (!send_event(events, status, sizeof status)) break;
+      if (!status[3]) {
+        end_offer();
+        offered = true;
+        if (inquiry >= 0) close(std::exchange(inquiry, -1));
+        classic = {};
+        memcpy(classic.address, packet + 4, 6);
+        classic.stage = ClassicPairing::Paging;
+        classic.deadline = Clock::now() + std::chrono::seconds(45);
+        visibility = connect_panel('C', classic.address);
+        if (visibility < 0 && !classic.finish(events)) break;
+      }
+      have = 0;
+      continue;
+    }
+    if (op == 0x2043 || op == 0x200e || op == 0x2016 ||
+        ((op == 0x0406 || op == 0x041d) && packet[3] >= 2 && packet[4] == 2 && !packet[5])) {
       if (!central.command(events, state, op, packet + 4, packet[3])) break;
       have = 0;
       continue;
@@ -756,10 +832,10 @@ void* serve(void* opaque) {
       have = 0;
       continue;
     }
-    if (Inbound::handles(op)) {
-      bool pending = inbound.stage != Inbound::Idle;
-      if (!inbound.command(events, visibility, op, packet + 4, packet[3])) break;
-      if (pending && inbound.stage == Inbound::Idle) end_offer();
+    if (ClassicPairing::handles(op)) {
+      bool pending = classic.stage != ClassicPairing::Idle;
+      if (!classic.command(events, visibility, op, packet + 4, packet[3])) break;
+      if (pending && classic.stage == ClassicPairing::Idle) end_offer();
       have = 0;
       continue;
     }
@@ -773,16 +849,16 @@ void* serve(void* opaque) {
     // host action once per visit, never enable it from an HCI command.
     // With a saved device, Settings can leave page scan on after exit.
     // Its Inquiry Cancel ends this visit, except while bluetoothd is
-    // suspending discovery to display an incoming pairing request.
-    bool left = op == 0x0402 && searching && !state.inquiring() && inbound.stage == Inbound::Idle;
+    // suspending discovery for pairing.
+    bool left = op == 0x0402 && searching && !state.inquiring() && classic.stage == ClassicPairing::Idle;
     if (!(state.page_scan & 2) || left) {
       offered = false;
       end_offer();
-      if (op == 0x0c03) inbound = {};
-      else if (!inbound.finish(events)) break;
-    } else if (inbound.stage != Inbound::Idle && (!state.pairing || !state.pairing_events)) {
+      if (op == 0x0c03) classic = {};
+      else if (!classic.finish(events)) break;
+    } else if (classic.stage != ClassicPairing::Idle && (!state.pairing || !state.pairing_events)) {
       end_offer();
-      if (!inbound.finish(events)) break;
+      if (!classic.finish(events)) break;
     } else if (!offered && state.inquiring()) {
       offered = true;
       visibility = connect_panel('V');
@@ -790,7 +866,7 @@ void* serve(void* opaque) {
     }
     if (searching != state.inquiring()) {
       if (inquiry >= 0) close(inquiry);
-      inquiry = state.inquiring() ? connect_panel('I') : -1;
+      inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging ? connect_panel('I') : -1;
     }
     if (active != state.discovering()) {
       if (scan >= 0) close(scan);

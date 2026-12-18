@@ -150,6 +150,37 @@ public final class BluetoothDiscoveryTest {
         peers.clear();
         check(peers.take(connect, 8, 13_001) == null);
 
+        BluetoothDiscovery.AudioPeers<String> audio = new BluetoothDiscovery.AudioPeers<>();
+        byte[] page = {'C',1,2,3,4,5,6};
+        byte[] headset = BluetoothDiscovery.accessory(address, 0x240404, -30, "Headset");
+        audio.input(1);
+        audio.report(headset, "first", 2);
+        check(audio.take(page, 3) == null);  // the tap that started the inquiry
+        audio.input(4);
+        check(audio.take(new byte[]{'C',6,5,4,3,2,1}, 5) == null);
+        check(audio.take(new byte[]{'C',1,2,3,4,5,6,7}, 5) == null);
+        check("first".equals(audio.take(page, 5)));
+        check(audio.take(page, 6) == null);
+        audio.report(BluetoothDiscovery.accessory(address, 0x38010c, -30, "Computer"), "other", 8);
+        audio.input(9);
+        check(audio.take(page, 10) == null);
+        audio.report(headset, "second", 11);
+        audio.input(12);
+        check(audio.take(page, 2013) == null);  // expired interaction
+        audio.input(45_010);
+        check(audio.take(page, 45_011) == null);  // expired sighting
+        audio.report(headset, "third", 45_012);
+        audio.input(45_013);
+        audio.clear();
+        check(audio.take(page, 45_014) == null);
+        audio.report(headset, "later", 50_000);
+        audio.input(50_002);
+        check(audio.take(page, 50_001) == null);  // input after the controller request
+        audio.input(0);  // system dialog took focus
+        check(audio.take(page, 50_003) == null);
+        audio.input(50_004);
+        check("later".equals(audio.take(page, 50_005)));
+
         byte[] ad = {2,1,6};
         check(Arrays.equals(BluetoothDiscovery.record(address, 1, true, -59, ad),
                 new byte[]{1,2,3,4,5,6,1,1,-59,2,1,6}));

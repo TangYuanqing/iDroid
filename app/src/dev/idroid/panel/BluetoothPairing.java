@@ -27,7 +27,7 @@ import android.system.StructPollfd;
 import java.io.FileDescriptor;
 import java.io.IOException;
 
-/** One incoming Classic bond during a user-approved visibility window. Main thread only. */
+/** One Classic pairing, selected in Settings or received while visible. Main thread only. */
 final class BluetoothPairing extends BroadcastReceiver {
     static final int PERMISSION = 74, DISCOVERABLE = 75;
     private static final int WAIT_FOCUS = -1;
@@ -35,14 +35,83 @@ final class BluetoothPairing extends BroadcastReceiver {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final MessageQueue queue = Looper.getMainLooper().getQueue();
     private final Runnable timeout = this::stop;
+    private final Runnable start = this::startBond;
+    final BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = new BluetoothDiscovery.AudioPeers<>();
     private LocalSocket peer;
     private BluetoothDiscovery.BondWindow<BluetoothDevice> window;
-    private BluetoothDevice bonded;
+    private BluetoothDevice selected, bonded;
+    private long startBy;
     private boolean focused, offered;
     private int boot, pending;
 
     BluetoothPairing(Activity activity) {
         this.activity = activity;
+    }
+
+    private boolean open() throws ErrnoException {
+        StructPollfd p = new StructPollfd();
+        p.fd = peer.getFileDescriptor();
+        p.events = (short) OsConstants.POLLIN;
+        return Os.poll(new StructPollfd[]{p}, 0) == 0;
+    }
+
+    private void watch() {
+        queue.addOnFileDescriptorEventListener(peer.getFileDescriptor(),
+                MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT, this::check);
+    }
+
+    void select(LocalSocket socket, byte[] request, long requestedAt) {
+        BluetoothDevice device = audio.take(request, requestedAt);
+        if (device == null || pending != 0 || !focused || selected != null || offered) {
+            close(socket);
+            return;
+        }
+        // The guest closed any unused visibility offer before paging.
+        // A bond initiated here must never trigger an incoming guest prompt.
+        stop();
+        peer = socket;
+        selected = device;
+        boot = Kernel.generation();
+        startBy = requestedAt + 1500;
+        try {
+            watch();
+            startBond();
+        } catch (RuntimeException unavailable) {
+            stop();
+        }
+    }
+
+    private void startBond() {
+        if (selected == null) return;
+        try {
+            BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+            if (!focused || !activity.hasWindowFocus() || !current() || !open() || adapter == null
+                    || !adapter.isEnabled() || SystemClock.elapsedRealtime() >= startBy
+                    || selected.getBondState() != BluetoothDevice.BOND_NONE) {
+                stop();
+                return;
+            }
+            // The inquiry worker may still be cancelling our own search.
+            // Never cancel someone else's discovery to make room.
+            if (adapter.isDiscovering()) {
+                handler.postDelayed(start, 100);
+                return;
+            }
+            if (!BluetoothInquiry.idle(activity, adapter) || !open()) {
+                stop();
+                return;
+            }
+            listen(BluetoothDiscovery.BondWindow.VISIBLE_SECONDS);
+            if (!open() || selected.getBondState() != BluetoothDevice.BOND_NONE) {
+                stop();
+                return;
+            }
+            boolean started = Build.VERSION.SDK_INT >= 37
+                    ? selected.createBond(BluetoothDevice.TRANSPORT_BREDR) : selected.createBond();
+            if (!started) stop();
+        } catch (ErrnoException | RuntimeException unavailable) {
+            stop();
+        }
     }
 
     // Take ownership of the nonblocking visibility socket. The guest closes
@@ -69,16 +138,11 @@ final class BluetoothPairing extends BroadcastReceiver {
                 stop();
                 return;
             }
-            StructPollfd p = new StructPollfd();
-            p.fd = peer.getFileDescriptor();
-            p.events = (short) OsConstants.POLLIN;
-            if (Os.poll(new StructPollfd[]{p}, 0) != 0) {
+            if (!open()) {
                 stop();
                 return;
             }
-            if (askPermission)
-                queue.addOnFileDescriptorEventListener(p.fd, MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT,
-                        this::check);
+            if (askPermission) watch();
             if (activity.checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
                     != PackageManager.PERMISSION_GRANTED) {
                 if (!askPermission) {
@@ -114,19 +178,19 @@ final class BluetoothPairing extends BroadcastReceiver {
             stop();
             return;
         }
-        try {
-            IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
-            if (Build.VERSION.SDK_INT < 37) filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
-            filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
-            // Only the Bluetooth service can supply a new bond. The app
-            // neither receives pairing codes nor confirms Android requests.
-            activity.registerReceiver(this, filter, Manifest.permission.BLUETOOTH_PRIVILEGED, null,
-                    Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
-            window = new BluetoothDiscovery.BondWindow<>(seconds, SystemClock.elapsedRealtime());
-            scheduleTimeout();
-        } catch (RuntimeException unavailable) {
-            stop();
-        }
+        try { listen(seconds); }
+        catch (RuntimeException unavailable) { stop(); }
+    }
+
+    private void listen(int seconds) {
+        IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT < 37) filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        // The app neither receives pairing codes nor confirms Android requests.
+        activity.registerReceiver(this, filter, Manifest.permission.BLUETOOTH_PRIVILEGED, null,
+                Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
+        window = new BluetoothDiscovery.BondWindow<>(seconds, SystemClock.elapsedRealtime());
+        scheduleTimeout();
     }
 
     private void scheduleTimeout() {
@@ -141,6 +205,7 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     void focus(boolean foreground) {
         focused = foreground;
+        if (!foreground) audio.input(0);
         if (peer == null) return;
         if (!current() || (offered && !foreground)) stop();
         else if (foreground && pending == WAIT_FOCUS) prompt(false);
@@ -157,7 +222,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         }
         try {
             BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-            if (device == null) return;
+            if (device == null || (selected != null && !selected.equals(device))) return;
             if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
                 if (intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
                         == BluetoothDevice.TRANSPORT_BREDR) window.observeClassicLink(device);
@@ -170,7 +235,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                 BluetoothAdapter adapter = BluetoothLink.adapter(activity);
                 boolean visible = adapter != null
                         && adapter.getScanMode() == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE;
-                if (window.start(device, visible, SystemClock.elapsedRealtime())) scheduleTimeout();
+                if (window.start(device, selected != null || visible, SystemClock.elapsedRealtime())) scheduleTimeout();
                 else stop();
             } else if (window.matches(device)) {
                 if (old != BluetoothDevice.BOND_BONDING || state != BluetoothDevice.BOND_BONDED) {
@@ -231,6 +296,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     void stop() {
         if (pending == WAIT_FOCUS) pending = 0;
         if (peer == null) return;
+        handler.removeCallbacks(start);
         handler.removeCallbacks(timeout);
         if (window != null) activity.unregisterReceiver(this);
         queue.removeOnFileDescriptorEventListener(peer.getFileDescriptor());
@@ -238,6 +304,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         peer = null;
         offered = false;
         window = null;
+        selected = null;
         bonded = null;
         // An outstanding system result still belongs to this request.
         // Discard it before accepting another request with the same code.

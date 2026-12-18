@@ -31,9 +31,10 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
-/** Foreground discovery, visibility and a single LE client. No HCI passthrough. */
+/** Foreground discovery, Classic pairing and a single LE client. No HCI passthrough. */
 final class BluetoothLink {
     private static final String TAG = "iDroidBluetooth";
     // The rate limit survives a temporary loss of focus.
@@ -219,13 +220,23 @@ final class BluetoothLink {
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-        // 'P' on power-on, 'I' for Inquiry, 'V' for visibility, 'G' for GATT.
+        // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT.
         // A silent connection is LE. Ignore transient filter changes.
         boolean explicit = Os.poll(fds, 350) != 0;
         if (explicit) {
             byte[] msg = new byte[9];
             if (closed || (p.revents & OsConstants.POLLIN) == 0) return false;
             int length = Os.read(fd, msg, 0, msg.length);
+            // 'C' identifies a selected Classic audio result. Like a
+            // visibility offer, this can outlive focus during Android's UI.
+            if (length == 7 && msg[0] == 'C') {
+                byte[] requestBytes = Arrays.copyOf(msg, length);
+                activity.runOnUiThread(() -> {
+                    if (!closed) pairing.select(peer, requestBytes, now);
+                    else try { peer.close(); } catch (IOException ignored) { }
+                });
+                return true;
+            }
             if (length > 0 && msg[0] == 'G') {
                 synchronized (this) {
                     if (closed || gatt != null || Os.poll(fds, 0) != 0) return false;
@@ -247,6 +258,7 @@ final class BluetoothLink {
             }
             if (msg[0] == 'P') {
                 synchronized (this) { peers.clear(); }
+                activity.runOnUiThread(() -> { if (!closed) pairing.audio.clear(); });
                 if (scanner(activity) != null) return false;
                 if (request.hasInput()) {
                     requestAccess();
@@ -310,7 +322,7 @@ final class BluetoothLink {
     private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest) {
         try (LocalSocket owned = peer) {
             if (closed || Os.poll(fds, 0) != 0) return;
-            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry);
+            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing.audio);
             else scanLe(owned.getFileDescriptor(), fds);
         } catch (ErrnoException | IOException | RuntimeException e) {
             if (!closed) Log.w(TAG, "Bluetooth scan unavailable");

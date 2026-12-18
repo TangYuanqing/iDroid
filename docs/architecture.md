@@ -254,7 +254,7 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
   the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
 
-### Bluetooth discovery, incoming pairing and GATT
+### Bluetooth discovery, pairing and GATT
 
 On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
 iPhone guest. Android asks for **Nearby devices** access on first use. If its
@@ -353,6 +353,32 @@ Disconnect ends it immediately. The physical keys stay with Android and
 the peer. Declining or forgetting the iOS record leaves that bond intact.
 Removing the Android bond later does not erase the guest record.
 
+#### Pair a Classic audio accessory from iOS
+
+Put an unpaired headset in pairing mode. Open **Settings → Bluetooth**
+on the virtual iPhone and tap the headset under **Other Devices**. The
+phone need not be discoverable. If Android asks to make the phone visible
+you can decline. Confirm any Android pairing prompt for the selected
+accessory. Look for the headset under **My Devices** in iOS.
+
+HCI Create Connection closes the incoming offer and ends the panel's
+inquiry. The controller sends `C` and the selected address on a fresh
+socket. The panel requires a named audio/video device reported by its own
+Classic search within 45 seconds and fresh input after the sighting. It
+uses the observed Android device, checks the adapter is idle, and starts
+one system bond. Android 17 and later let it specify BR/EDR. On earlier
+releases it checks the transport before reporting success to the guest.
+
+Only the selected device can complete this exchange. After Android
+confirms the new bond, the controller reports Connection Complete and uses
+the same guest SSP and final bond check as for incoming pairing. Cancelling
+the guest request stops the exchange. Android may still finish bonding or
+connect its own audio profile. Forgetting a device in iOS does not remove
+the Android bond. The virtual link only lasts for pairing. On 24B156,
+Settings can then display **Connection Unsuccessful** when it looks for an
+audio profile. Dismiss the notice and check **My Devices**. A saved
+headset shows **Not Connected** even if Android is using it for audio.
+
 #### Low energy discovery
 
 To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
@@ -400,9 +426,11 @@ The panel maps the advertised services to a small ATT table on LE handle
 one ATT packet per message. The bearer uses MTU 23 and supports reads,
 writes with response and notifications (up to 20 bytes per write or
 notification). Characteristic values come from Android GATT callbacks.
+After a reconnect, cached accesses to reassigned handles and repeated
+service/characteristic UUID pairs require fresh discovery.
 The panel drops the client on loss of focus, disconnect, reset, a stalled
 operation or 60 seconds of inactivity. Classic reconnection from Settings,
-outgoing pairing, audio profiles and system file transfer are unsupported.
+guest audio profiles and system file transfer are unsupported.
 
 ## Guest networking
 

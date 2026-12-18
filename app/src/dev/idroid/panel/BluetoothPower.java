@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.provider.Settings;
 
 /** iOS owns its Bluetooth switch. Android only authorizes access to the radio. */
@@ -58,6 +59,7 @@ final class BluetoothPower {
 
     void stop() {
         focused = false;
+        pairing.audio.clear();
         pairing.stop();
         closeLink();
     }
@@ -71,7 +73,10 @@ final class BluetoothPower {
     }
 
     void input() {
-        if (link != null) link.input();
+        if (link != null) {
+            link.input();
+            pairing.audio.input(SystemClock.elapsedRealtime());
+        }
     }
 
     // When the guest boots or regains focus, the radio may no longer be

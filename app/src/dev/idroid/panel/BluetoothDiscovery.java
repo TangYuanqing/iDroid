@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
@@ -164,6 +165,48 @@ final class BluetoothDiscovery {
             T match = entries.get(key(request, 1));
             if (match != null) clear();
             return match;
+        }
+    }
+
+    // Tapping an audio accessory in Settings starts a Classic page. A tap
+    // that opened Settings or started the search must not authorize a bond.
+    static final class AudioPeers<T> {
+        private static final class Seen<T> {
+            final T device;
+            final long time;
+            Seen(T device, long time) { this.device = device; this.time = time; }
+        }
+
+        private final LinkedHashMap<Long, Seen<T>> found = new LinkedHashMap<>();
+        private long input;
+
+        private static long address(byte[] p, int offset) {
+            long result = 0;
+            for (int i = 0; i < 6; ++i) result = (result << 8) | (p[offset + i] & 255);
+            return result;
+        }
+
+        void input(long now) { input = now; }
+
+        void clear() {
+            found.clear();
+            input = 0;
+        }
+
+        void report(byte[] record, T device, long now) {
+            if (record.length <= 10 || (record[7] & 31) != 4 || device == null) return;
+            long key = address(record, 0);
+            if (found.size() >= 64 && !found.containsKey(key)) found.remove(found.keySet().iterator().next());
+            found.put(key, new Seen<>(device, now));
+        }
+
+        T take(byte[] request, long now) {
+            if (request.length != 7 || request[0] != 'C') return null;
+            Seen<T> seen = found.get(address(request, 1));
+            if (seen == null || input <= seen.time || now < input || now - input > 2000
+                    || now - seen.time >= 45_000) return null;
+            clear();
+            return seen.device;
         }
     }
 

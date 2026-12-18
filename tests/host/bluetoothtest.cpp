@@ -104,13 +104,16 @@ int main() {
   send_bytes(tx, {3, 12, 0, 1, 1, 16, 0});  // fragmented Reset and Local Version
   assert(event(rx) == Bytes({4, 14, 4, 1, 3, 12, 0}));
   assert(event(rx).size() == 15);
-  assert(command(0x1002).size() == 71);
+  auto supported = command(0x1002);
+  assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
   assert(command(0x0c14).size() == 255);
   assert(command(0xfce2, Bytes(251, 7)).size() == 258);
   command(0xfce2, Bytes(252), 0x12);
   command(0x200d, {}, 1);  // this firmware uses Extended Create Connection
   command(0xfe29, {1}, 0x12);
   command(0xfe29, {2,0,0,0,0,0,0,0,0}, 0x12);
+  command(0xfe29, {0x19,0,0,0,0,0,0,0,0});
+  command(0xfe29, {0,0,0,0,0,0,0,0,0});
   command(0x200b, {1,32,0,64,0,0,0}, 0x12);
   command(0x200b, {1,64,0,32,0,0,0});
   command(0x200c, {1, 0});
@@ -375,8 +378,7 @@ int main() {
   command(0x0c1a, {0});  // left the page during the final check
   refused();
   ended(offer);
-  auto approved = [&] {
-    incoming();
+  auto approve = [&] {
     confirm();
     send_bytes(offer, {'Y'});
     assert(event(rx) == Bytes({4,0x36,7,0,6,5,4,3,2,1}));
@@ -385,15 +387,76 @@ int main() {
     assert(Bytes(key.begin(), key.begin() + 9) == Bytes({4,0x18,23,6,5,4,3,2,1}));
     ended(offer);
   };
-  approved();
+  incoming();
+  approve();
   assert(!ready(rx, 250));  // do not tear down the link in the key notification burst
   command(0x1009);  // the controller still responds during the grace period
   assert(event(rx) == down);
-  approved();
+  incoming();
+  approve();
   send_bytes(tx, {1,6,4,3,1,0,0x13});  // explicit disconnect takes precedence
   assert(event(rx) == Bytes({4,15,4,0,1,6,4}));
   assert(event(rx) == down);
   assert(!ready(rx, 25));
+  // Tapping a Classic audio row asks the panel to pair only that peer.
+  // Close the incoming offer; do not treat its response as an outbound bond.
+  auto createClassic = [&](unsigned status) {
+    send_bytes(tx, {1,5,4,13,6,5,4,3,2,1,0x18,0xcc,1,0,0,0,1});
+    assert(event(rx) == Bytes({4,15,4,uint8_t(status),1,5,4}));
+  };
+  auto page = [&] {
+    int previous = visible();
+    createClassic(0);
+    ended(previous);
+    assert(ready(server));
+    offer = accept(server, nullptr, nullptr);
+    uint8_t target[8];
+    assert(offer >= 0 && ready(offer) && read(offer, target, sizeof target) == 7);
+    assert(Bytes(target, target + 7) == Bytes({'C',1,2,3,4,5,6}));
+    assert(!ready(rx, 25));
+  };
+  command(0x0c1a, {0});
+  createClassic(0x0c);
+  send_bytes(tx, {1,5,4,0});
+  assert(event(rx) == Bytes({4,15,4,0x12,1,5,4}));
+  assert(!ready(server, 25));
+  page();
+  createClassic(0x0c);
+  command(0x0408, {5,5,4,3,2,1}, 2);
+  command(0x0408, {6,5,4,3,2,1});
+  assert(event(rx) == Bytes({4,3,11,2,0,0,6,5,4,3,2,1,1,0}));
+  ended(offer);
+  for (const auto& wrong : {bond, Bytes{7,2,3,4,5,6,4,4,0x24,'B'}, Bytes{'Y'}}) {
+    page();
+    send_bytes(offer, wrong);
+    assert(event(rx) == Bytes({4,3,11,5,0,0,6,5,4,3,2,1,1,0}));
+    ended(offer);
+  }
+  page();
+  send_bytes(offer, {1,2,3,4,5,6,4,4,0x24,'B'});
+  assert(event(rx) == Bytes({4,3,11,0,1,0,6,5,4,3,2,1,1,0}));
+  assert(event(rx) == Bytes({4,0x17,6,6,5,4,3,2,1}));
+  send_bytes(tx, {1,15,4,4,1,0,0x18,0xcc});
+  assert(event(rx) == Bytes({4,15,4,0,1,15,4}));
+  assert(event(rx) == Bytes({4,29,5,0,1,0,0x18,0xcc}));
+  for (uint8_t op : {27,29}) {
+    send_bytes(tx, {1,op,4,2,1,0});
+    assert(event(rx) == Bytes({4,15,4,0,1,op,4}));
+    auto reply = event(rx);
+    assert(reply[1] == (op == 27 ? 11 : 12) && !reply[3] && reply[4] == 1 && !reply[5]);
+  }
+  command(0x0809, {9,0}, 2);
+  assert(command(0x0809, {1,0}) == Bytes({4,14,7,1,9,8,0,1,0,0}));
+  command(0x080d, {1,0,0,0});
+  send_bytes(tx, {2,1,32,10,0,6,0,1,0,10,1,2,0,2,0});
+  assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
+  command(0x040c, {6,5,4,3,2,1});
+  assert(event(rx)[1] == 0x32);
+  assert(event(rx)[1] == 0x31);
+  command(0x042b, {6,5,4,3,2,1,1,0,4});
+  assert(event(rx)[1] == 0x33);
+  approve();
+  assert(event(rx) == down);
   incoming();
   command(0x0c03);
   ended(offer);
