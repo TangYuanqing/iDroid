@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.Manifest;
+import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
+import android.bluetooth.BluetoothDevice;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.net.LocalSocket;
+import android.net.MacAddress;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.MessageQueue;
+import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+
+import java.io.FileDescriptor;
+import java.io.IOException;
+
+/** One incoming Classic bond during a user-approved visibility window. Main thread only. */
+final class BluetoothPairing extends BroadcastReceiver {
+    static final int PERMISSION = 74, DISCOVERABLE = 75;
+    private static final int WAIT_FOCUS = -1;
+    private final Activity activity;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final MessageQueue queue = Looper.getMainLooper().getQueue();
+    private final Runnable timeout = this::stop;
+    private LocalSocket peer;
+    private BluetoothDiscovery.BondWindow<BluetoothDevice> window;
+    private BluetoothDevice bonded, classic;
+    private boolean focused, offered;
+    private int boot, pending;
+
+    BluetoothPairing(Activity activity) {
+        this.activity = activity;
+    }
+
+    // Take ownership of the nonblocking visibility socket. The guest closes
+    // it on page exit, reset or power off, even while a system dialog is up.
+    void request(LocalSocket socket) {
+        if (peer != null || pending != 0 || !focused) {
+            close(socket);
+            return;
+        }
+        peer = socket;
+        boot = Kernel.generation();
+        prompt(true);
+    }
+
+    private void prompt(boolean askPermission) {
+        pending = 0;
+        try {
+            // The intent can also enable Bluetooth. Never present it with a
+            // disabled, transitioning or already discoverable adapter.
+            BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+            if (!current() || !focused || !activity.hasWindowFocus() || adapter == null
+                    || !adapter.isEnabled() || adapter.getScanMode() != BluetoothAdapter.SCAN_MODE_CONNECTABLE
+                    || (!askPermission && !BluetoothInquiry.idle(activity, adapter))) {
+                stop();
+                return;
+            }
+            StructPollfd p = new StructPollfd();
+            p.fd = peer.getFileDescriptor();
+            p.events = (short) OsConstants.POLLIN;
+            if (Os.poll(new StructPollfd[]{p}, 0) != 0) {
+                stop();
+                return;
+            }
+            if (askPermission)
+                queue.addOnFileDescriptorEventListener(p.fd, MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT,
+                        this::check);
+            if (activity.checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                if (!askPermission) {
+                    stop();
+                    return;
+                }
+                pending = PERMISSION;
+                activity.requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE}, PERMISSION);
+                return;
+            }
+            pending = DISCOVERABLE;
+            activity.startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                    .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION,
+                            BluetoothDiscovery.BondWindow.VISIBLE_SECONDS), DISCOVERABLE);
+        } catch (ErrnoException | RuntimeException unavailable) {
+            pending = 0;
+            stop();
+        }
+    }
+
+    void permissionResult(boolean granted) {
+        if (pending != PERMISSION) return;
+        pending = 0;
+        if (!granted || peer == null || !current()) stop();
+        else if (focused) prompt(false);
+        else pending = WAIT_FOCUS;
+    }
+
+    void result(int seconds) {
+        if (pending != DISCOVERABLE) return;
+        pending = 0;
+        if (peer == null || seconds <= 0 || !current()) {
+            stop();
+            return;
+        }
+        try {
+            IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+            filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+            filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+            // Only the Bluetooth service can supply a new bond. The app
+            // neither receives pairing codes nor confirms Android requests.
+            activity.registerReceiver(this, filter, Manifest.permission.BLUETOOTH_PRIVILEGED, null,
+                    Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
+            window = new BluetoothDiscovery.BondWindow<>(seconds, SystemClock.elapsedRealtime());
+            scheduleTimeout();
+        } catch (RuntimeException unavailable) {
+            stop();
+        }
+    }
+
+    private void scheduleTimeout() {
+        handler.removeCallbacks(timeout);
+        handler.postDelayed(timeout, window.remaining(SystemClock.elapsedRealtime()));
+    }
+
+    private boolean current() {
+        return Kernel.generation() == boot && Device.current(activity) == Device.PHONE
+                && !activity.isFinishing() && !activity.isDestroyed() && !activity.isInPictureInPictureMode();
+    }
+
+    void focus(boolean foreground) {
+        focused = foreground;
+        if (peer == null) return;
+        if (!current() || (offered && !foreground)) stop();
+        else if (foreground && pending == WAIT_FOCUS) prompt(false);
+        else if (foreground && bonded != null) offer();
+    }
+
+    @Override public void onReceive(Context context, Intent intent) {
+        if (window == null) return;
+        String action = intent.getAction();
+        if (!current() || window.remaining(SystemClock.elapsedRealtime()) == 0
+                || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+            stop();
+            return;
+        }
+        try {
+            BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            if (device == null) return;
+            if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                if (intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
+                        == BluetoothDevice.TRANSPORT_BREDR) classic = device;
+                return;
+            }
+            if (!BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) return;
+            int old = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, -1);
+            int state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
+            if (old == BluetoothDevice.BOND_NONE && state == BluetoothDevice.BOND_BONDING) {
+                BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+                boolean visible = adapter != null
+                        && adapter.getScanMode() == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE;
+                if (window.start(device, visible, SystemClock.elapsedRealtime())) scheduleTimeout();
+                else stop();
+            } else if (window.matches(device)) {
+                if (old != BluetoothDevice.BOND_BONDING || state != BluetoothDevice.BOND_BONDED) {
+                    stop();
+                    return;
+                }
+                bonded = device;
+                if (focused) offer();
+            }
+        } catch (RuntimeException unavailable) {
+            stop();
+        }
+    }
+
+    private boolean valid() {
+        if (!focused || !activity.hasWindowFocus() || !current() || window == null
+                || window.remaining(SystemClock.elapsedRealtime()) == 0
+                || bonded == null || bonded.getBondState() != BluetoothDevice.BOND_BONDED) return false;
+        if (Build.VERSION.SDK_INT >= 37)
+            return bonded.getBondStatus(BluetoothDevice.TRANSPORT_BREDR) != null;
+        // Older releases have no transport-specific bond query. For a
+        // dual-mode peer require a Classic link observed in this window.
+        return bonded.getType() == BluetoothDevice.DEVICE_TYPE_CLASSIC || bonded.equals(classic);
+    }
+
+    private void offer() {
+        if (offered) return;
+        try {
+            if (valid()) {
+                BluetoothClass cls = bonded.getBluetoothClass();
+                byte[] record = cls == null ? null : BluetoothDiscovery.bond(
+                        MacAddress.fromString(bonded.getAddress()).toByteArray(),
+                        BluetoothInquiry.deviceClass(cls), bonded.getName());
+                if (record != null && Os.write(peer.getFileDescriptor(), record, 0, record.length) == record.length) {
+                    offered = true;
+                    window.waitForGuest(SystemClock.elapsedRealtime());
+                    scheduleTimeout();
+                    return;
+                }
+            }
+        } catch (ErrnoException | IOException | RuntimeException ignored) { }
+        stop();
+    }
+
+    // A guest confirmation needs a fresh check of the same Android bond.
+    // No reply on cancellation, a closed peer or lost foreground access.
+    private int check(FileDescriptor fd, int events) {
+        if (peer == null || peer.getFileDescriptor() != fd) return 0;
+        try {
+            byte[] request = new byte[2];
+            if (offered && Os.read(fd, request, 0, 2) == 1 && request[0] == '?' && valid())
+                Os.write(fd, new byte[]{'Y'}, 0, 1);
+        } catch (ErrnoException | IOException | RuntimeException ignored) { }
+        stop();
+        return 0;
+    }
+
+    void stop() {
+        if (pending == WAIT_FOCUS) pending = 0;
+        if (peer == null) return;
+        handler.removeCallbacks(timeout);
+        if (window != null) activity.unregisterReceiver(this);
+        queue.removeOnFileDescriptorEventListener(peer.getFileDescriptor());
+        close(peer);
+        peer = null;
+        offered = false;
+        window = null;
+        bonded = classic = null;
+        // An outstanding system result still belongs to this request.
+        // Discard it before accepting another request with the same code.
+    }
+
+    private static void close(LocalSocket socket) {
+        try { socket.close(); } catch (IOException ignored) { }
+    }
+}
