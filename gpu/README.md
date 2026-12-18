@@ -203,6 +203,11 @@ What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation
 precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
 render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
 
+On iPhone and iPad, GPU composition uses `CA_VIBRANT_CLAMP_LIMIT=1` to keep
+vibrancy within the range of the 8-bit framebuffer. Core Animation applies
+the limit before blending the highlight over a pressed button. Clipping only
+at the final store can turn both the Back arrow and its background white.
+
 ## Display timing
 
 Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
@@ -674,14 +679,16 @@ instances' and triangles' writes. Core Animation clears, fills and blits a path'
 coverage with instanced strips that read it in place: drawn whole, their instances
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
-The restart is left out where the draw before, in the same rendering instance,
-was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
-the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
-line in the GPU host's log counts them.
-An eligible draw with nothing to split, such as a strip of one instance, restarts
-only after an ordinary draw in the same rendering instance: on the Adreno 750 the
-in-pass barrier alone does not always show it what that draw wrote.
+The restart is left out when the previous draw in the same rendering instance
+was itself split and fetched every colour the new draw fetches. A draw recorded
+whole, such as a single triangle, can follow either kind of fetch draw under
+the same colour rule. The GPU host counts skipped restarts in `reims-vgpu: passes over`.
+
+For example, when a button is pressed, Core Animation fetches colour 0 to
+populate colour 1, then fetches both. On Adreno 750, an in-pass barrier alone
+can leave the first read of colour 1 stale, hiding the Back arrow in Settings.
+Restarting when the draw starts fetching colour 1 makes the write visible.
+Further draws fetching the same colours or a subset use the in-pass barrier.
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the
