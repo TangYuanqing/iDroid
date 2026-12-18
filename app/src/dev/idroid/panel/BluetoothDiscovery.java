@@ -3,6 +3,8 @@
 package dev.idroid.panel;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /** Timing and wire formats for foreground Bluetooth discovery. */
@@ -71,6 +73,7 @@ final class BluetoothDiscovery {
     // Android may finish numeric comparison after discoverability expires.
     static final class BondWindow<T> {
         static final int VISIBLE_SECONDS = 45;
+        private final Set<T> classicPeers = new HashSet<>();
         private T candidate;
         private long end;
 
@@ -85,12 +88,23 @@ final class BluetoothDiscovery {
         boolean start(T device, boolean discoverable, long now) {
             if (candidate != null || device == null || !discoverable || now >= end) return false;
             candidate = device;
+            classicPeers.removeIf(peer -> !device.equals(peer));
             end = now + 45_000;  // finish this comparison without extending radio visibility
             return true;
         }
 
         boolean matches(T device) {
             return candidate != null && candidate.equals(device);
+        }
+
+        // ACL events can precede BOND_BONDING. Once the candidate is
+        // known, keep only its observation through guest confirmation.
+        void observeClassicLink(T device) {
+            if (candidate == null || matches(device)) classicPeers.add(device);
+        }
+
+        boolean sawClassicLink(T device) {
+            return matches(device) && classicPeers.contains(device);
         }
 
         void waitForGuest(long now) {

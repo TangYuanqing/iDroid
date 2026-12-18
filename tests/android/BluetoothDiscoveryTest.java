@@ -104,6 +104,24 @@ public final class BluetoothDiscoveryTest {
         window.waitForGuest(20_000);
         check(window.remaining(49_999) == 1 && window.remaining(50_000) == 0);
 
+        // A headset can reconnect after the computer's Classic ACL event,
+        // either before BOND_BONDING or while iOS is asking for confirmation.
+        window = new BluetoothDiscovery.BondWindow<>(45, 0);
+        window.observeClassicLink("computer");
+        window.observeClassicLink("headset");
+        check(window.start("computer", true, 100));
+        check(window.sawClassicLink("computer") && !window.sawClassicLink("headset"));
+        window.waitForGuest(200);
+        window.observeClassicLink("headset");
+        check(window.sawClassicLink("computer") && !window.sawClassicLink("headset"));
+
+        // A new window requires fresh evidence for its own peer.
+        window = new BluetoothDiscovery.BondWindow<>(45, 0);
+        window.observeClassicLink("headset");
+        check(window.start("computer", true, 100) && !window.sawClassicLink("computer"));
+        window.observeClassicLink("computer");
+        check(window.sawClassicLink("computer"));
+
         byte[] address = {1,2,3,4,5,6};
         byte[] ad = {2,1,6};
         check(Arrays.equals(BluetoothDiscovery.record(address, 1, true, -59, ad),

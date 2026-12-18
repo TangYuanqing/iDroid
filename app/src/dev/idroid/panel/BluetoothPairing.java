@@ -37,7 +37,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private final Runnable timeout = this::stop;
     private LocalSocket peer;
     private BluetoothDiscovery.BondWindow<BluetoothDevice> window;
-    private BluetoothDevice bonded, classic;
+    private BluetoothDevice bonded;
     private boolean focused, offered;
     private int boot, pending;
 
@@ -116,7 +116,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         }
         try {
             IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
-            filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+            if (Build.VERSION.SDK_INT < 37) filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
             filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
             // Only the Bluetooth service can supply a new bond. The app
             // neither receives pairing codes nor confirms Android requests.
@@ -160,7 +160,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             if (device == null) return;
             if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
                 if (intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
-                        == BluetoothDevice.TRANSPORT_BREDR) classic = device;
+                        == BluetoothDevice.TRANSPORT_BREDR) window.observeClassicLink(device);
                 return;
             }
             if (!BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) return;
@@ -193,7 +193,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             return bonded.getBondStatus(BluetoothDevice.TRANSPORT_BREDR) != null;
         // Older releases have no transport-specific bond query. For a
         // dual-mode peer require a Classic link observed in this window.
-        return bonded.getType() == BluetoothDevice.DEVICE_TYPE_CLASSIC || bonded.equals(classic);
+        return bonded.getType() == BluetoothDevice.DEVICE_TYPE_CLASSIC || window.sawClassicLink(bonded);
     }
 
     private void offer() {
@@ -238,7 +238,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         peer = null;
         offered = false;
         window = null;
-        bonded = classic = null;
+        bonded = null;
         // An outstanding system result still belongs to this request.
         // Discard it before accepting another request with the same code.
     }
