@@ -7,7 +7,9 @@ import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,7 +45,7 @@ final class BluetoothAttributes<T> {
         final byte[] type, value;
         final T target;
         int end;
-        boolean configuration, subscribed;
+        boolean configuration, subscribed, discovered;
 
         Attribute(int handle, byte[] type, byte[] value, T target, int properties) {
             this.handle = handle;
@@ -58,6 +60,7 @@ final class BluetoothAttributes<T> {
     private Attribute<T> service;
     private UUID serviceId;
     private final HashMap<Integer, List<UUID>> definitions = new HashMap<>();
+    private final HashSet<List<UUID>> repeated = new HashSet<>();
     private final Declarations known;
     private final ArrayDeque<byte[]> early = new ArrayDeque<>();
     private Attribute<T> pending;
@@ -87,7 +90,13 @@ final class BluetoothAttributes<T> {
         if (properties == 0) return;
         byte[] type = id(uuid);
         int handle = rows.size() + 2;
-        definitions.put(handle, Arrays.asList(serviceId, uuid));
+        List<UUID> definition = Arrays.asList(serviceId, uuid);
+        if (definitions.containsValue(definition) && repeated.add(definition)) {
+            // Invalidate a formerly unique instance even if the guest
+            // never rediscovers either copy during this connection.
+            known.values.replaceAll((key, old) -> old.equals(definition) ? Collections.emptyList() : old);
+        }
+        definitions.put(handle, definition);
         byte[] declaration = buffer(3 + type.length).put((byte) properties)
                 .putShort((short) handle).put(type).array();
         rows.add(new Attribute<>(handle - 1, shortId(0x2803), declaration, null, 0));
@@ -113,8 +122,16 @@ final class BluetoothAttributes<T> {
     }
 
     private void discovered(Attribute<T> row) {
+        // An explicit discovery can reassign a former value handle to a
+        // service or declaration. A cached Read alone cannot do that.
+        known.values.remove(row.handle);
         List<UUID> definition = definitions.get(row.handle + 1);
-        if (definition != null) known.values.put(row.handle + 1, definition);
+        if (definition == null) return;
+        Attribute<T> value = rows.get(row.handle);
+        value.discovered = true;
+        // Repeated UUIDs have no stable ordinal. Trust each instance only
+        // on this connection, even if just one survives the next reconnect.
+        known.values.put(value.handle, repeated.contains(definition) ? Collections.emptyList() : definition);
     }
 
     // One result per response also works for 128-bit types at the default MTU.
@@ -164,11 +181,14 @@ final class BluetoothAttributes<T> {
         write = op == 18;
         if (row.value != null) {
             if (write) return error(op, handle, 3);
+            if (known.values.containsKey(handle)) return error(op, handle, 0x12);
             discovered(row);
             return buffer(1 + row.value.length).put((byte) 11).put(row.value).array();
         }
         int valueHandle = row.configuration ? handle - 1 : handle;
-        if (!definitions.get(valueHandle).equals(known.values.get(valueHandle)))
+        List<UUID> definition = definitions.get(valueHandle);
+        if (!rows.get(valueHandle - 1).discovered
+                && (repeated.contains(definition) || !definition.equals(known.values.get(valueHandle))))
             return error(op, handle, 0x12);  // Database Out Of Sync
         if (row.configuration) {
             if (!write) return new byte[]{11, (byte) (row.subscribed ? 1 : 0), 0};
