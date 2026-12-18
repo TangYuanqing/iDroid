@@ -313,12 +313,12 @@ visibility.
 
 After recent foreground input, with Classic support and an idle adapter,
 the panel requests Nearby devices advertising access if needed and asks
-Android to make the phone discoverable for 45 seconds. After granting
-permission the panel waits for focus and rechecks the page and adapter.
-Declining leaves the guest switch alone. Accept the system prompt and look for the
-Android phone's existing name in another device's Bluetooth settings. The
-phone keeps its Bluetooth identity. Android owns the timeout, so visibility
-can outlast the page or even the guest.
+Android to make the phone discoverable for 45 seconds. Once the user grants
+permission, the panel waits for focus and rechecks the page and adapter.
+Declining leaves the guest switch alone. To test, accept the system prompt
+and look for the Android phone's existing name in another device's Bluetooth
+settings. The phone keeps its Bluetooth identity. Android owns the timeout,
+so visibility can outlast the page or even the guest.
 
 #### Incoming Classic pairing
 
@@ -348,10 +348,9 @@ triggers a `?` on the same socket. The panel rechecks the bond and replies
 aborts the exchange. A successful reply lets the controller create a
 random guest-only link key. It allows one second for the daemon to
 save the record before closing the temporary virtual link. A guest
-Disconnect ends it immediately. The physical keys stay with Android
-and the peer. Declining or forgetting
-the iOS record leaves that bond intact. Removing the Android bond later
-does not erase the guest record.
+Disconnect ends it immediately. The physical keys stay with Android and
+the peer. Declining or forgetting the iOS record leaves that bond intact.
+Removing the Android bond later does not erase the guest record.
 
 #### Low energy discovery
 
