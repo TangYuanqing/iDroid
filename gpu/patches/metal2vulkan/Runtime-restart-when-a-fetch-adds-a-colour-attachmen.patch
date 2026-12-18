@@ -289,7 +289,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..33a24c4ed99cdbdd0f2a4217c807e09b
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index c44c1c93c386178ce0d81953da683eab9ad3e988..6bd195ea95f61a5d8a049e33936252b9a298059a 100644
+index c44c1c93c386178ce0d81953da683eab9ad3e988..33fb13cd4350c207ecd7d21cb18f5a7ea45141d9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
 @@ -494,9 +494,9 @@ pub(crate) mod on_device {
@@ -430,12 +430,12 @@ index c44c1c93c386178ce0d81953da683eab9ad3e988..6bd195ea95f61a5d8a049e33936252b9
 +        let pipeline = |fragment, output| {
 +            let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
 +            desc.fragment = Some(function(fragment));
-+            for slot in 0..2 {
++            for (slot, attachment) in desc.color_attachments[..2].iter_mut().enumerate() {
 +                let mut color = ColorAttachmentDescriptor::new(format);
 +                if slot != output {
 +                    color.write_mask = ColorWriteMask::NONE;
 +                }
-+                desc.color_attachments[slot] = Some(color);
++                *attachment = Some(color);
 +            }
 +            desc
 +        };
