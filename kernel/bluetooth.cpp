@@ -94,20 +94,21 @@ struct Controller {
         if (required(0)) {
           // 24B156 skips LE setup as well if Inquiry/Cancel are missing.
           data[0] = 0xb3;   // Inquiry, Create Connection, their cancels and Disconnect
-          data[1] = 0x4f;   // inbound, link key replies, change packet type
-          data[2] = 0xa8;   // remote name, supported features and version
+          data[1] = 0xcf;   // inbound, link key replies, packet type, authentication
+          data[2] = 0xa9;   // encryption, remote name, supported features and version
           data[4] = 0x80;   // Role Discovery
           data[5] = 0xc4;   // Write Link Policy Settings, Set Event Mask, Reset
           data[7] = 0xc3;   // local name and scan enable
-          data[9] = 0x03;   // class of device
+          data[9] = 0x33;   // class of device, automatic flush timeout
           data[10] = 0x60;  // flow control, host buffer size
+          data[11] = 0x02;  // Write Link Supervision Timeout
           data[12] = 0xc0;  // inquiry mode
           data[14] = 0xe8;  // local version/features, buffer size
           data[15] = 0x02;  // local address
           data[17] = 0x63;  // extended inquiry response, simple pairing mode
           data[18] = 0x88;  // default erroneous data reporting, IO capability reply
           data[19] = 0x03;  // user confirmation replies
-          data[20] = 0x08;  // IO capability negative reply
+          data[20] = 0x18;  // IO capability negative reply, encryption key size
           data[24] = 0x40;  // LE host support
           data[25] = 0x17;  // LE event mask, buffer, local features, random address
           data[26] = 0xec;  // LE scan, cancel creation, filter list
@@ -128,6 +129,7 @@ struct Controller {
           event[2] += 2;
         }
         if (!page) {
+          data[0] = 0x04;  // encryption
           data[3] = 0x40;  // inquiry with RSSI
           data[4] = 0x40;  // LE
           data[6] = 0x09;  // extended inquiry and simple pairing
@@ -396,12 +398,68 @@ bool send_event(int fd, const uint8_t* p, size_t n) {
 
 // Wait for Android to authenticate a selected peer, or accept an incoming
 // bond. Both paths use guest SSP (Core Vol 4 E, 7.1, 7.2 and 7.7).
-// One short-lived virtual ACL handle (1) is reserved for that exchange.
-// No Android link key, passkey, HCI command or ACL data crosses the socket.
+// Handle 1 is also used for the selected audio sink. Only complete L2CAP
+// PDUs cross the socket. Android never shares a key or receives raw HCI.
 struct ClassicPairing {
-  enum Stage { Idle, Paging, Request, Key, Capability, Confirm, Verify, Disconnect } stage = Idle;
+  enum Stage { Idle, Paging, Request, Key, Capability, Confirm, Verify, Disconnect, Audio } stage = Idle;
   Clock::time_point deadline = never;
   uint8_t address[6]{}, name[248]{};
+  bool outgoing = false, resume = false, encrypted = false;
+  uint8_t key_size = 0;
+  uint16_t flush_timeout = 0;
+  // The audio sink negotiates a 1000-byte MTU. Reassemble the 251-byte
+  // ACL fragments before passing a single packet to the panel.
+  uint8_t pdu[1004]{};
+  unsigned used = 0;
+  uint8_t info[10]{};
+
+  bool acl(int events, int panel, const uint8_t* p) {
+    constexpr uint8_t credit[] = {4, 19, 5, 1, 1,0, 1,0};
+    if (!send_event(events, credit, sizeof credit)) return false;
+    if (!outgoing) return true;
+    unsigned len = p[3];
+    if (p[2] == 0 || p[2] == 0x20) used = 0;
+    else if (p[2] != 0x10 || !used) return finish(events);
+    if (!len || len > sizeof pdu - used) return finish(events);
+    memcpy(pdu + used, p + 5, len);
+    used += len;
+    if (used < 4) return true;
+    unsigned total = 4u + (pdu[0] | pdu[1] << 8);
+    if (total > sizeof pdu || used > total) return finish(events);
+    if (used < total) return true;
+    used = 0;
+    // 24B156 can send Information Request before the bond recheck.
+    if (stage != Audio) {
+      if (total == sizeof info && pdu[2] == 1 && !pdu[3] && pdu[4] == 10)
+        memcpy(info, pdu, sizeof info);
+      return true;
+    }
+    // The sink reserves CID 0x40 for SDP. Media channels require an
+    // Encryption Change in addition to the verified physical transport.
+    if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40))) return finish(events);
+    return send(panel, pdu, total, MSG_NOSIGNAL) == total || finish(events);
+  }
+
+  bool receive(int events, int panel) {
+    uint8_t frame[5 + 251] = {2,1,0x20};
+    ssize_t n = recv(panel, frame + 5, 251, MSG_TRUNC);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return true;
+    if (n < 4 || n > 251 || frame[5] + 4 != n || frame[6]) return finish(events);
+    frame[3] = n;
+    return send_event(events, frame, 5 + n);
+  }
+
+  bool ready(int events, int panel, uint8_t size) {
+    if (!outgoing || stage != Verify || size < 7 || size > 16 || Clock::now() >= deadline)
+      return finish(events);
+    key_size = size;
+    if (resume) {
+      stage = Audio;
+      deadline = never;
+    } else if (!finish(events, true)) return false;
+    return stage != Audio || !info[0] || send(panel, info, sizeof info, MSG_NOSIGNAL) == sizeof info
+           || finish(events);
+  }
 
   bool connected(int events) {
     uint8_t up[] = {4, 3, 11, 0, 1,0, 0,0,0,0,0,0, 1,0};
@@ -441,7 +499,7 @@ struct ClassicPairing {
       memcpy(rejected + 6, address, 6);
       return send_event(events, rejected, sizeof rejected);
     }
-    if (previous >= Capability && previous <= Verify) {
+    if (!resume && previous >= Capability && previous <= Verify) {
       // The guest keeps its own association in My Devices. Generate a
       // guest-only unauthenticated combination key, never usable on air.
       uint8_t key[26] = {4, 0x18, 23};
@@ -453,6 +511,10 @@ struct ClassicPairing {
       if (!send_event(events, complete, sizeof complete)) return false;
       if (success) {
         if (!send_event(events, key, sizeof key)) return false;
+        if (outgoing) {
+          stage = Audio;
+          return true;
+        }
         // 24B156 can report "Connection Unsuccessful" while committing
         // the new key, even with a 200 ms gap. Give bluetoothd one second
         // to finish. Continue processing commands, including Disconnect.
@@ -461,13 +523,14 @@ struct ClassicPairing {
         return true;
       }
     }
-    // No profile or data channel remains open after pairing.
+    // The physical link remains under Android's control.
     constexpr uint8_t down[] = {4, 5, 4, 0, 1,0, 0x13};
     return send_event(events, down, sizeof down);
   }
 
   static bool handles(unsigned op) {
     return op == 0x0406 || (op >= 0x0408 && op <= 0x040c) || op == 0x0419 ||
+           op == 0x0411 || op == 0x0413 || op == 0x0c27 || op == 0x0c28 || op == 0x0c37 || op == 0x1408 ||
            op == 0x040f || op == 0x041b || op == 0x041d || op == 0x0809 || op == 0x080d ||
            (op >= 0x042b && op <= 0x042d) || op == 0x0434;
   }
@@ -494,6 +557,49 @@ struct ClassicPairing {
     }
     // The temporary virtual link remains active as central. Android owns
     // the role and power policy of the physical link.
+    if (op == 0x0411 || op == 0x0413) {
+      bool auth = op == 0x0411;
+      if (n != (auth ? 2u : 3u) || (!auth && p[2] > 1)) return status(0x12);
+      if (stage != Audio || p[0] != 1 || p[1]) return status(2);
+      if (!auth && !p[2]) return status(0x0c);  // never disable host encryption
+      if (!status(0)) return false;
+      if (auth) {
+        constexpr uint8_t done[] = {4,6,3,0,1,0};
+        return send_event(events, done, sizeof done);
+      }
+      constexpr uint8_t change[] = {4,8,4,0,1,0,1};
+      encrypted = true;
+      return send_event(events, change, sizeof change);
+    }
+    if (op == 0x0c27 || op == 0x0c28) {
+      // 24B156 waits for Write Automatic Flush Timeout before configuring
+      // the AVDTP media channel. Local delivery never retransmits, so
+      // keep the policy on this virtual ACL only (Vol 4 E, 7.3.29-30).
+      bool read = op == 0x0c27;
+      uint8_t reply[] = {4,14,uint8_t(read ? 8 : 6),1,uint8_t(op),0x0c,0,0,0,0,0};
+      if (n != (read ? 2u : 4u)) reply[6] = 0x12;
+      else {
+        memcpy(reply + 7, p, 2);
+        if (stage < Key || p[0] != 1 || p[1]) reply[6] = 2;
+        else if (read) {
+          reply[9] = flush_timeout;
+          reply[10] = flush_timeout >> 8;
+        } else if (p[3] > 7) reply[6] = 0x12;
+        else flush_timeout = p[2] | p[3] << 8;
+      }
+      return send_event(events, reply, 3 + reply[2]);
+    }
+    if (op == 0x0c37 || op == 0x1408) {
+      bool size = op == 0x1408;
+      uint8_t reply[] = {4,14,uint8_t(size ? 7 : 6),1,uint8_t(op),uint8_t(op >> 8),0,1,0,0};
+      if (n != (size ? 2u : 4u)) reply[6] = 0x12;
+      else if (stage < Key || p[0] != 1 || p[1]) reply[6] = 2;
+      else if (size) {
+        if (!encrypted) reply[6] = 0x0c;
+        else reply[9] = key_size;
+      }
+      return send_event(events, reply, 3 + reply[2]);
+    }
     if (op == 0x0809 || op == 0x080d) {
       bool role = op == 0x0809;
       uint8_t reply[] = {4, 14, uint8_t(role ? 7 : 6), 1, uint8_t(op), 8, 0, 1,0, 0};
@@ -509,7 +615,7 @@ struct ClassicPairing {
         uint8_t changed[] = {4, 29, 5, 0, 1,0, p[2],p[3]};
         return send_event(events, changed, sizeof changed);
       }
-      constexpr uint8_t features[] = {4, 11, 11, 0, 1,0, 0,0,0,0x40,0,0,9,0};
+      uint8_t features[] = {4, 11, 11, 0, 1,0, uint8_t(outgoing ? 4 : 0),0,0,0x40,0,0,9,0};
       constexpr uint8_t version[] = {4, 12, 8, 0, 1,0, 9, 0xff,0xff, 0,0};
       return op == 0x041b ? send_event(events, features, sizeof features)
                           : send_event(events, version, sizeof version);
@@ -545,7 +651,7 @@ struct ClassicPairing {
     else if (!matches || stage != expected) reply[6] = 0x0c;
     if (!send_event(events, reply, sizeof reply)) return false;
     if (reply[6]) return true;
-    if (op == 0x040c) {  // Link Key Request Negative Reply
+    if (op == 0x040c && !resume) {  // Link Key Request Negative Reply
       // The virtual association has no numeric comparison. Android and
       // the remote host handled that on the physical transport.
       uint8_t remote[] = {4, 0x32, 9, 0,0,0,0,0,0, 3,0,4};
@@ -561,7 +667,11 @@ struct ClassicPairing {
       stage = Confirm;
       return send_event(events, confirm, sizeof confirm);
     }
-    if (op == 0x042c) {  // Guest accepted. Recheck the same bond with Android.
+    // An active output may also be a saved guest row. Never replace
+    // the guest key when bluetoothd provides it on an outgoing link.
+    if (op == 0x040b && outgoing) resume = true;
+    if (op == 0x042c || (op == 0x040b && resume)) {
+      // Guest consent or a saved guest key. Recheck the same Android bond.
       // Do not accept a reply already queued before this request.
       uint8_t extra;
       if (recv(panel, &extra, 1, MSG_PEEK) >= 0 || errno != EAGAIN) return finish(events);
@@ -740,18 +850,30 @@ void* serve(void* opaque) {
     if (r < 0 || fds[2].revents) break;
     if (!fds[0].revents) {
       if (fds[5].revents && !central.receive(events)) break;
-      if (fds[4].revents) {
+      if (fds[4].revents && classic.stage == ClassicPairing::Audio) {
+        if (!classic.receive(events, visibility)) break;
+        if (classic.stage == ClassicPairing::Idle) end_offer();
+      } else if (fds[4].revents) {
         uint8_t record[9 + 248];
         ssize_t n = recv(visibility, record, sizeof record, MSG_TRUNC);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n > 0 && !waiting && state.pairing && state.pairing_events &&
+        if (n == 1 && record[0] == 'R' && classic.stage == ClassicPairing::Paging) {
+          // Only a positive Link Key Request Reply can resume an existing
+          // audio route. Do not import Android's list of paired devices.
+          classic.resume = true;
+          if (!classic.connected(events)) break;
+        } else if (n == 2 && record[0] == 'A' && classic.stage == ClassicPairing::Verify) {
+          if (!classic.ready(events, visibility, record[1])) break;
+          if (classic.stage == ClassicPairing::Idle) end_offer();
+        } else if (n > 0 && !waiting && state.pairing && state.pairing_events &&
             (classic.stage == ClassicPairing::Idle || classic.stage == ClassicPairing::Paging)
             && classic_record(record, n, 9)) {
           if (!classic.start(events, record, n)) break;
           if (classic.stage == ClassicPairing::Idle) end_offer();
         } else {
           end_offer();
-          if (!classic.finish(events, n == 1 && record[0] == 'Y' && Clock::now() < classic.deadline)) break;
+          bool approved = !classic.outgoing && n == 1 && record[0] == 'Y';
+          if (!classic.finish(events, approved && Clock::now() < classic.deadline)) break;
         }
       }
       if (fds[3].revents) {
@@ -790,10 +912,8 @@ void* serve(void* opaque) {
       if (packet[3] > 251 || (have >= 5 && packet[4])) break;
       if (have < 5u + packet[3]) continue;
       if (classic.stage >= ClassicPairing::Key && packet[1] == 1 && !(packet[2] & 15)) {
-        // bluetoothd can issue L2CAP information requests during SSP.
-        // Release its buffer even though this handle carries no profile.
-        constexpr uint8_t credit[] = {4, 19, 5, 1, 1, 0, 1, 0};
-        if (!send_event(events, credit, sizeof credit)) break;
+        if (!classic.acl(events, visibility, packet)) break;
+        if (classic.stage == ClassicPairing::Idle) end_offer();
       } else if (!central.acl(events, packet)) break;
       have = 0;
       continue;
@@ -813,6 +933,7 @@ void* serve(void* opaque) {
         offered = true;
         if (inquiry >= 0) close(std::exchange(inquiry, -1));
         classic = {};
+        classic.outgoing = true;
         memcpy(classic.address, packet + 4, 6);
         classic.stage = ClassicPairing::Paging;
         classic.deadline = Clock::now() + std::chrono::seconds(45);
@@ -842,7 +963,8 @@ void* serve(void* opaque) {
     bool active = state.discovering();
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
-    if (op == 0x0c03 && !event[6]) central.reset();
+    bool reset = op == 0x0c03 && !event[6];
+    if (reset) central.reset();
     if (!send_event(events, event, size)) break;
     // Opening Bluetooth settings on 24B156 enables page scan and starts
     // Inquiry in either order. Page scan is not discoverability. Offer a
@@ -851,15 +973,18 @@ void* serve(void* opaque) {
     // Its Inquiry Cancel ends this visit, except while bluetoothd is
     // suspending discovery for pairing.
     bool left = op == 0x0402 && searching && !state.inquiring() && classic.stage == ClassicPairing::Idle;
-    if (!(state.page_scan & 2) || left) {
+    // A completed audio connection outlives the Settings page, but
+    // never the controller. A malformed Reset must leave it alone.
+    bool audio = classic.stage == ClassicPairing::Audio;
+    if (reset || (!audio && (!(state.page_scan & 2) || left))) {
       offered = false;
       end_offer();
-      if (op == 0x0c03) classic = {};
+      if (reset) classic = {};
       else if (!classic.finish(events)) break;
-    } else if (classic.stage != ClassicPairing::Idle && (!state.pairing || !state.pairing_events)) {
+    } else if (!audio && classic.stage != ClassicPairing::Idle && (!state.pairing || !state.pairing_events)) {
       end_offer();
       if (!classic.finish(events)) break;
-    } else if (!offered && state.inquiring()) {
+    } else if (!audio && !offered && state.inquiring()) {
       offered = true;
       visibility = connect_panel('V');
       waiting = visibility >= 0;

@@ -32,6 +32,7 @@
 #include <thread>
 
 #include "../../kernel/gen/trap_names.inc"
+#include "../../kernel/bluetooth_audio.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/identity.h"
@@ -100,6 +101,10 @@ bool enabled() { return false; }
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
 }  // namespace wifi
+namespace bluetooth::audio {
+bool call(const char*, int, const uint64_t*, trap::Sys*) { return false; }
+void closed(int) {}
+}  // namespace bluetooth::audio
 namespace commpage {
 uint64_t absolute_time() { return mock_time; }
 }  // namespace commpage

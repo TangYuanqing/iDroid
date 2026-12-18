@@ -180,6 +180,21 @@ public final class BluetoothDiscoveryTest {
         check(audio.take(page, 50_003) == null);
         audio.input(50_004);
         check("later".equals(audio.take(page, 50_005)));
+        check(!audio.recent(page, 50_006));
+        audio.input(50_007);
+        audio.report(headset, "previous", 50_008);
+        audio.route(headset, 50_009);
+        check(!audio.routed(page, 50_010)); // opening Settings is not selection
+        audio.input(50_011);
+        check(audio.routed(page, 50_012));
+        check(!audio.routed(new byte[]{'C',6,5,4,3,2,1}, 50_012));
+        check(audio.take(page, 50_012) == null); // cannot start a physical bond
+        audio.input(95_009);
+        check(!audio.routed(page, 95_009));
+        audio.route(headset, 95_010);
+        audio.input(95_011);
+        audio.clear();
+        check(!audio.routed(page, 95_012));
 
         byte[] ad = {2,1,6};
         check(Arrays.equals(BluetoothDiscovery.record(address, 1, true, -59, ad),

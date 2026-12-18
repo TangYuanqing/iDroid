@@ -17,6 +17,7 @@
 #include "avc.h"
 #include "battery.h"
 #include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "fileport.h"
@@ -286,6 +287,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

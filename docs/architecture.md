@@ -259,7 +259,7 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
 iPhone guest. Android asks for **Nearby devices** access on first use. If its
 radio is off, Android asks whether to turn it on. Turning Bluetooth off in
-iOS stops guest scans and the guest's GATT client. Android's radio and
+iOS stops guest scans, the guest's GATT client and guest headset playback. Android's radio and
 other connections stay on.
 The firmware remembers the iOS switch across restarts.
 
@@ -288,7 +288,7 @@ data. Android 12–14 lacks a public address-type API, so these releases use
 the public-address encoding.
 
 An `I` requests Classic discovery. Reports carry the address, Class of Device,
-signed RSSI and UTF-8 name. Only named devices seen during this search are
+signed RSSI and UTF-8 name. During a radio search only named devices seen in this search are
 reported, once each. On API 36.1 and later the panel checks the discovery
 transport. Older releases only report the device type, so dual-mode devices
 can be ambiguous. The controller constructs the HCI events locally, including
@@ -298,7 +298,11 @@ limit and the guest's deadline all close the inquiry socket.
 Android Classic discovery is system-wide. The panel skips it during another
 discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
 checks bonded devices for active links. It stops its own request when Android
-reports a connection. To test, put an accessory in discoverable mode before
+reports a connection. With one active A2DP output on Android 17 or later,
+the panel can instead report just that encrypted output to the guest, with
+a local RSSI placeholder of zero. It waits one inquiry interval so Settings
+can subscribe on its first visit. Closing the socket cancels the wait.
+To test radio discovery, put an accessory in discoverable mode before
 opening **Settings → Bluetooth** with Android idle. Look for its name under
 Devices. Leave and reopen the page for another scan.
 
@@ -333,9 +337,13 @@ the pairing exchange ends. There is no profile or data connection.
 The visibility socket survives the temporary loss of focus during the
 system dialogs. A positive activity result starts a bounded listener for
 Bluetooth service broadcasts. It follows one device from unpaired through
-bonding to bonded while the guest page stays open. The peer must start
-pairing while the phone is discoverable. It then has up to 45 seconds
-to finish, without renewing visibility. The panel checks the BR/EDR
+bonding to bonded while the guest page stays open. Pairing must start
+while the phone is discoverable. Android's bond broadcasts do not reliably
+identify which side initiated pairing. A new pairing started by another
+Android app during this window can therefore also prompt iOS to remember
+that device. Check the peer before accepting. A pairing already in progress
+has up to 45 seconds to finish without renewing visibility.
+The panel checks the BR/EDR
 bond on Android 17 and later. On older versions it requires a Classic
 device or evidence of a BR/EDR link during this window. The panel sends
 only this peer's address, Class of Device and name, only in the foreground.
@@ -355,29 +363,54 @@ Removing the Android bond later does not erase the guest record.
 
 #### Pair a Classic audio accessory from iOS
 
-Put an unpaired headset in pairing mode. Open **Settings → Bluetooth**
-on the virtual iPhone and tap the headset under **Other Devices**. The
-phone need not be discoverable. If Android asks to make the phone visible
-you can decline. Confirm any Android pairing prompt for the selected
-accessory. Look for the headset under **My Devices** in iOS.
+Outgoing pairing and audio require Android 17 (API 37) or later. The
+panel needs per-transport bond and encryption information and the actual
+output devices of a playing track. Earlier releases still support
+discovery and the incoming pairing flow above.
+
+1. Put an unpaired Classic A2DP headset in pairing mode with Android idle.
+   Open **Settings → Bluetooth** on the virtual iPhone. Decline phone
+   visibility if prompted. It is optional for outgoing pairing.
+2. Tap the headset under **Other Devices** and confirm any Android pairing
+   prompt for it. Once Android connects the media output, look for
+   **Connected** under **My Devices** and check the iOS audio route.
+3. To reconnect, connect the headset to Android first, then tap its saved
+   row in iOS. If you forgot it only in iOS, reopen the page and tap it
+   under **Other Devices**. Neither operation initiates a new Android bond.
+
+Android selects the physical media route. The panel cannot force a
+disconnected profile to connect. Keep the app in the foreground. Loss of
+focus, a guest disconnect or a lost route ends the virtual link. Forgetting
+the accessory in iOS leaves Android's bond intact.
 
 HCI Create Connection closes the incoming offer and ends the panel's
 inquiry. The controller sends `C` and the selected address on a fresh
-socket. The panel requires a named audio/video device reported by its own
-Classic search within 45 seconds and fresh input after the sighting. It
-uses the observed Android device, checks the adapter is idle, and starts
-one system bond. Android 17 and later let it specify BR/EDR. On earlier
-releases it checks the transport before reporting success to the guest.
+socket. A new Android bond requires a named audio/video device reported
+by the panel's own Classic search within 45 seconds and fresh input after
+the sighting. The panel uses the observed Android device, checks the
+adapter is idle and starts one BR/EDR bond. It waits up to 12 seconds
+after bonding for Android to connect the selected A2DP output. Cancelling
+ends the guest request. Android can still finish the physical pairing.
 
-Only the selected device can complete this exchange. After Android
-confirms the new bond, the controller reports Connection Complete and uses
-the same guest SSP and final bond check as for incoming pairing. Cancelling
-the guest request stops the exchange. Android may still finish bonding or
-connect its own audio profile. Forgetting a device in iOS does not remove
-the Android bond. The virtual link only lasts for pairing. On 24B156,
-Settings can then display **Connection Unsuccessful** when it looks for an
-audio profile. Dismiss the notice and check **My Devices**. A saved
-headset shows **Not Connected** even if Android is using it for audio.
+Only the selected device can complete this exchange. With an existing
+Android bond, a tap after the local output report permits a new guest
+association. Otherwise the panel sends `R` and the controller requires
+a positive Link Key Request Reply from the guest. A new guest pairing
+uses Secure Simple Pairing. For both paths the final `?` rechecks the
+BR/EDR bond, encryption and unique A2DP output. The panel sends `A` and
+the physical encryption key size. No Android key material crosses the socket.
+
+On 24B156 the guest audio service and `bluetoothd` exchange A2DP data
+through a Skywalk user pipe. The kernel supports one keyed instance for
+these two services on Bluetooth-enabled boots. The two channels use
+fixed-size packet rings backed by a private sequenced-packet socket.
+The virtual controller reassembles ACL fragments and forwards complete
+L2CAP packets. The panel provides SDP and an AVDTP sink for stereo or
+joint-stereo SBC at 44.1 or 48 kHz. Media requires guest encryption.
+The panel decodes the stream to PCM for an Android `AudioTrack` and checks
+its actual routes before each write. Android controls encoding and
+transmission to the physical headset. This covers media playback only.
+There is no call audio, microphone, AVRCP or LE Audio support.
 
 #### Low energy discovery
 

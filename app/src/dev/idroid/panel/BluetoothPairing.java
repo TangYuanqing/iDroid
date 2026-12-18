@@ -26,6 +26,7 @@ import android.system.StructPollfd;
 
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.Arrays;
 
 /** One Classic pairing, selected in Settings or received while visible. Main thread only. */
 final class BluetoothPairing extends BroadcastReceiver {
@@ -36,12 +37,14 @@ final class BluetoothPairing extends BroadcastReceiver {
     private final MessageQueue queue = Looper.getMainLooper().getQueue();
     private final Runnable timeout = this::stop;
     private final Runnable start = this::startBond;
+    private final Runnable route = this::offer;
     final BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = new BluetoothDiscovery.AudioPeers<>();
     private LocalSocket peer;
     private BluetoothDiscovery.BondWindow<BluetoothDevice> window;
     private BluetoothDevice selected, bonded;
     private long startBy;
-    private boolean focused, offered;
+    private boolean focused, offered, resume;
+    private BluetoothOutput output;
     private int boot, pending;
 
     BluetoothPairing(Activity activity) {
@@ -61,8 +64,8 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     void select(LocalSocket socket, byte[] request, long requestedAt) {
-        BluetoothDevice device = audio.take(request, requestedAt);
-        if (device == null || pending != 0 || !focused || selected != null || offered) {
+        if (Build.VERSION.SDK_INT < 37 || !audio.recent(request, requestedAt)
+                || pending != 0 || !focused || selected != null || offered) {
             close(socket);
             return;
         }
@@ -70,12 +73,35 @@ final class BluetoothPairing extends BroadcastReceiver {
         // A bond initiated here must never trigger an incoming guest prompt.
         stop();
         peer = socket;
-        selected = device;
+        boolean routed = audio.routed(request, requestedAt);
+        selected = audio.take(request, requestedAt);
+        audio.clear();
         boot = Kernel.generation();
         startBy = requestedAt + 1500;
         try {
             watch();
-            startBond();
+            if (selected != null) {
+                startBond();
+                return;
+            }
+            // An active output can only reuse its encrypted Android
+            // connection. A new iOS association requires a tap after
+            // the route was shown. Otherwise require a saved guest key.
+            BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+            if (adapter == null || !current() || !activity.hasWindowFocus()
+                    || SystemClock.elapsedRealtime() >= startBy) {
+                stop();
+                return;
+            }
+            BluetoothDevice saved = adapter.getRemoteDevice(Arrays.copyOfRange(request, 1, 7));
+            if (BluetoothOutput.keySize(activity, saved) == 0) {
+                stop();
+                return;
+            }
+            selected = bonded = saved;
+            resume = !routed;
+            listen(10);
+            offer();
         } catch (RuntimeException unavailable) {
             stop();
         }
@@ -106,9 +132,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                 stop();
                 return;
             }
-            boolean started = Build.VERSION.SDK_INT >= 37
-                    ? selected.createBond(BluetoothDevice.TRANSPORT_BREDR) : selected.createBond();
-            if (!started) stop();
+            if (!selected.createBond(BluetoothDevice.TRANSPORT_BREDR)) stop();
         } catch (ErrnoException | RuntimeException unavailable) {
             stop();
         }
@@ -205,7 +229,11 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     void focus(boolean foreground) {
         focused = foreground;
-        if (!foreground) audio.input(0);
+        if (!foreground) {
+            audio.input(0);
+            handler.removeCallbacks(route);
+            stopOutput();
+        }
         if (peer == null) return;
         if (!current() || (offered && !foreground)) stop();
         else if (foreground && pending == WAIT_FOCUS) prompt(false);
@@ -243,6 +271,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                     return;
                 }
                 bonded = device;
+                if (selected != null) startBy = SystemClock.elapsedRealtime() + 12_000;
                 if (focused) offer();
             }
         } catch (RuntimeException unavailable) {
@@ -263,10 +292,20 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     private void offer() {
         if (offered) return;
+        handler.removeCallbacks(route);
         try {
             if (valid()) {
+                // Android can announce BOND_BONDED before selecting A2DP.
+                if (selected != null && BluetoothOutput.keySize(activity, bonded) == 0) {
+                    if (!resume && SystemClock.elapsedRealtime() < startBy && open()) {
+                        handler.postDelayed(route, 200);
+                        return;
+                    }
+                    stop();
+                    return;
+                }
                 BluetoothClass cls = bonded.getBluetoothClass();
-                byte[] record = cls == null ? null : BluetoothDiscovery.bond(
+                byte[] record = resume ? new byte[]{'R'} : cls == null ? null : BluetoothDiscovery.bond(
                         MacAddress.fromString(bonded.getAddress()).toByteArray(),
                         BluetoothInquiry.deviceClass(cls), bonded.getName());
                 if (record != null && Os.write(peer.getFileDescriptor(), record, 0, record.length) == record.length) {
@@ -286,23 +325,51 @@ final class BluetoothPairing extends BroadcastReceiver {
         if (peer == null || peer.getFileDescriptor() != fd) return 0;
         try {
             byte[] request = new byte[2];
-            if (offered && Os.read(fd, request, 0, 2) == 1 && request[0] == '?' && valid())
-                Os.write(fd, new byte[]{'Y'}, 0, 1);
+            if (offered && Os.read(fd, request, 0, 2) == 1 && request[0] == '?' && valid()) {
+                if (selected == null) {
+                    Os.write(fd, new byte[]{'Y'}, 0, 1);
+                } else {
+                    int size = BluetoothOutput.keySize(activity, bonded);
+                    if (size != 0 && Os.write(fd, new byte[]{'A', (byte) size}, 0, 2) == 2) {
+                        BluetoothOutput sink = new BluetoothOutput(activity, bonded, peer);
+                        LocalSocket owned = peer;
+                        detach();
+                        output = sink;
+                        try { new Thread(sink, "bt-audio").start(); }
+                        catch (RuntimeException unavailable) { close(owned); stop(); }
+                        return 0;
+                    }
+                }
+            }
         } catch (ErrnoException | IOException | RuntimeException ignored) { }
         stop();
         return 0;
     }
 
+    private void stopOutput() {
+        if (output != null) {
+            output.stop();
+            output = null;
+        }
+    }
+
     void stop() {
         if (pending == WAIT_FOCUS) pending = 0;
+        stopOutput();
         if (peer == null) return;
+        LocalSocket socket = peer;
+        detach();
+        close(socket);
+    }
+
+    private void detach() {
         handler.removeCallbacks(start);
+        handler.removeCallbacks(route);
         handler.removeCallbacks(timeout);
         if (window != null) activity.unregisterReceiver(this);
         queue.removeOnFileDescriptorEventListener(peer.getFileDescriptor());
-        close(peer);
         peer = null;
-        offered = false;
+        resume = offered = false;
         window = null;
         selected = null;
         bonded = null;

@@ -106,6 +106,8 @@ int main() {
   assert(event(rx).size() == 15);
   auto supported = command(0x1002);
   assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
+  assert((supported[16] & 0x30) == 0x30);  // Read/Write Automatic Flush Timeout
+  command(0x0c28, {1,0,2,0}, 2);
   assert(command(0x0c14).size() == 255);
   assert(command(0xfce2, Bytes(251, 7)).size() == 258);
   command(0xfce2, Bytes(252), 0x12);
@@ -378,13 +380,16 @@ int main() {
   command(0x0c1a, {0});  // left the page during the final check
   refused();
   ended(offer);
-  auto approve = [&] {
-    confirm();
-    send_bytes(offer, {'Y'});
+  auto verifyKey = [&] {
     assert(event(rx) == Bytes({4,0x36,7,0,6,5,4,3,2,1}));
     auto key = event(rx);
     assert(key.size() == 26 && key.back() == 4);
     assert(Bytes(key.begin(), key.begin() + 9) == Bytes({4,0x18,23,6,5,4,3,2,1}));
+  };
+  auto approve = [&] {
+    confirm();
+    send_bytes(offer, {'Y'});
+    verifyKey();
     ended(offer);
   };
   incoming();
@@ -455,8 +460,76 @@ int main() {
   assert(event(rx)[1] == 0x31);
   command(0x042b, {6,5,4,3,2,1,1,0,4});
   assert(event(rx)[1] == 0x33);
-  approve();
+  confirm();
+  send_bytes(offer, {'A',16});
+  verifyKey();
+  auto fromGuest = [&](const Bytes& data) {
+    Bytes packet(data.size() + 1);
+    assert(ready(offer) && read(offer, packet.data(), packet.size()) == ssize_t(data.size()));
+    assert(std::equal(data.begin(), data.end(), packet.begin()));
+  };
+  fromGuest({6,0,1,0,10,1,2,0,2,0});  // queued during SSP
+  command(0x0c37, {1,0,0,32});
+  command(0x1408, {1,0}, 0x0c);
+  send_bytes(tx, {1,0x13,4,3,1,0,1});
+  assert(event(rx) == Bytes({4,15,4,0,1,0x13,4}));
+  assert(event(rx) == Bytes({4,8,4,0,1,0,1}));
+  assert(command(0x1408, {1,0}).back() == 16);
+  assert(command(0x0c27, {1,0}) == Bytes({4,14,8,1,0x27,12,0,1,0,0,0}));
+  assert(command(0x0c28, {1,0,0xff,7}) == Bytes({4,14,6,1,0x28,12,0,1,0}));
+  command(0x0c28, {1,0,0,8}, 0x12);
+  command(0x0c28, {2,0,1,0}, 2);
+  command(0x0c28, {1,0}, 0x12);
+  assert(command(0x0c27, {1,0}) == Bytes({4,14,8,1,0x27,12,0,1,0,0xff,7}));
+  send_bytes(tx, {2,1,32,6,0,5,0,66,0,11,12});
+  assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
+  assert(!ready(offer, 25));
+  send_bytes(tx, {2,1,16,3,0,13,14,15});
+  assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
+  fromGuest({5,0,66,0,11,12,13,14,15});
+  command(0x0c1a, {0});  // an audio route can outlive Settings
+  command(0x0c03, {1}, 0x12);  // malformed Reset does not close it
+  send_bytes(offer, {2,0,65,0,2,1});
+  Bytes frame(11);
+  assert(ready(rx) && read(rx, frame.data(), frame.size()) == 11);
+  assert(frame == Bytes({2,1,32,6,0,2,0,65,0,2,1}));
+  close(offer);
   assert(event(rx) == down);
+  auto resume = [&](bool saved, bool reported = false) {
+    page();
+    if (reported) send_bytes(offer, {1,2,3,4,5,6,4,4,0x24,'B'});
+    else send_bytes(offer, {'R'});
+    assert(event(rx) == Bytes({4,3,11,0,1,0,6,5,4,3,2,1,1,0}));
+    assert(event(rx) == Bytes({4,0x17,6,6,5,4,3,2,1}));
+    Bytes key{6,5,4,3,2,1};
+    if (saved) key.resize(22, 5);
+    command(saved ? 0x040b : 0x040c, key);
+    if (saved) fromGuest({'?'});
+  };
+  resume(false);  // an Android record alone must never create a guest key
+  assert(event(rx) == down);
+  ended(offer);
+  resume(true, true);  // a saved row was also reported as the active sink
+  send_bytes(offer, {'A',16});
+  assert(!ready(rx, 30));
+  assert(command(0x0c27, {1,0}) == Bytes({4,14,8,1,0x27,12,0,1,0,0,0}));
+  send_bytes(tx, {2,1,32,5,0,1,0,66,0,0}); // media before Encryption Change
+  assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
+  assert(event(rx) == down);
+  ended(offer);
+  for (Bytes invalid : {Bytes{'Y'}, Bytes{'A',0}, Bytes{'A',17}}) {
+    resume(true);
+    send_bytes(offer, invalid);
+    assert(event(rx) == down);
+    ended(offer);
+  }
+  resume(true);
+  send_bytes(offer, {'A',16});
+  assert(!ready(rx, 30));  // resuming does not replace the saved guest key
+  send_bytes(tx, {2,1,16,1,0,0});  // continuation without a first fragment
+  assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
+  assert(event(rx) == down);
+  ended(offer);
   incoming();
   command(0x0c03);
   ended(offer);

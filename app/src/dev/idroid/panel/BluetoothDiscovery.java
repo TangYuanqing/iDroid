@@ -178,7 +178,7 @@ final class BluetoothDiscovery {
         }
 
         private final LinkedHashMap<Long, Seen<T>> found = new LinkedHashMap<>();
-        private long input;
+        private long input, routed, routedAt;
 
         private static long address(byte[] p, int offset) {
             long result = 0;
@@ -186,25 +186,42 @@ final class BluetoothDiscovery {
             return result;
         }
 
-        void input(long now) { input = now; }
+        synchronized void input(long now) { input = now; }
 
-        void clear() {
+        synchronized void clear() {
             found.clear();
-            input = 0;
+            input = routedAt = 0;
         }
 
-        void report(byte[] record, T device, long now) {
+        // The active media route is not a radio sighting. It can authorize
+        // a new guest association, never a new Android bond.
+        synchronized void route(byte[] record, long now) {
+            routed = address(record, 0);
+            routedAt = now;
+            found.remove(routed);
+        }
+
+        synchronized boolean routed(byte[] request, long now) {
+            return recent(request, now) && address(request, 1) == routed && routedAt > 0
+                    && input > routedAt && now - routedAt < 45_000;
+        }
+
+        synchronized void report(byte[] record, T device, long now) {
             if (record.length <= 10 || (record[7] & 31) != 4 || device == null) return;
             long key = address(record, 0);
+            if (key == routed) routedAt = 0;
             if (found.size() >= 64 && !found.containsKey(key)) found.remove(found.keySet().iterator().next());
             found.put(key, new Seen<>(device, now));
         }
 
-        T take(byte[] request, long now) {
-            if (request.length != 7 || request[0] != 'C') return null;
+        synchronized boolean recent(byte[] request, long now) {
+            return request.length == 7 && request[0] == 'C' && input > 0 && now >= input && now - input <= 2000;
+        }
+
+        synchronized T take(byte[] request, long now) {
+            if (!recent(request, now)) return null;
             Seen<T> seen = found.get(address(request, 1));
-            if (seen == null || input <= seen.time || now < input || now - input > 2000
-                    || now - seen.time >= 45_000) return null;
+            if (seen == null || input <= seen.time || now - seen.time >= 45_000) return null;
             clear();
             return seen.device;
         }

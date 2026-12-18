@@ -38,7 +38,7 @@ final class BluetoothInquiry extends BroadcastReceiver {
     }
 
     // Discovery occupies the shared radio. Leave an existing discovery and
-    // active links alone. Use bonds only to check link state, never as results.
+    // active links alone. Never return the adapter's list of bonds.
     static boolean idle(Context context, BluetoothAdapter adapter) {
         if (!adapter.isEnabled()
                 || adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
@@ -60,6 +60,28 @@ final class BluetoothInquiry extends BroadcastReceiver {
                      BluetoothDiscovery.AudioPeers<BluetoothDevice> audio) throws ErrnoException {
         BluetoothAdapter adapter = BluetoothLink.adapter(context);
         if (adapter == null) return;
+        if (Build.VERSION.SDK_INT >= 37 && adapter.getProfileConnectionState(BluetoothProfile.A2DP)
+                == BluetoothProfile.STATE_CONNECTED) {
+            // A headset already playing through Android is normally no
+            // longer discoverable. Expose only the active encrypted route
+            // on this foreground inquiry. Never run radio discovery here.
+            // Settings can miss an immediate local result on its first
+            // visit after boot. Allow one inquiry interval for the guest
+            // to subscribe. An exit or cancellation interrupts this wait.
+            if (Os.poll(fds, 1280) != 0) return;
+            BluetoothDevice device = BluetoothOutput.active(context, adapter);
+            BluetoothClass cls = device == null ? null : device.getBluetoothClass();
+            if (cls == null || cls.getMajorDeviceClass() != BluetoothClass.Device.Major.AUDIO_VIDEO) return;
+            // The virtual sink is local. It has no over-the-air RSSI.
+            byte[] record = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
+                    deviceClass(cls), 0, device.getName());
+            try {
+                if (record != null && Os.poll(fds, 0) == 0
+                        && Os.write(fds[0].fd, record, 0, record.length) == record.length)
+                    audio.route(record, SystemClock.elapsedRealtime());
+            } catch (IOException ignored) { }
+            return;
+        }
         BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd, audio);
         IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
         filter.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
