@@ -536,8 +536,7 @@ notification). Characteristic values come from Android GATT callbacks.
 After a reconnect, cached accesses to reassigned handles and repeated
 service/characteristic UUID pairs require fresh discovery.
 The panel drops the client on loss of focus, disconnect, reset, a stalled
-operation or 60 seconds of inactivity. Classic reconnection from Settings,
-guest audio profiles and system file transfer are unsupported.
+operation or 60 seconds of inactivity. System file transfer is unsupported.
 
 ## Guest networking
 
