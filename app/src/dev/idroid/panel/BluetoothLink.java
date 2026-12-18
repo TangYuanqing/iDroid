@@ -18,6 +18,7 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.net.MacAddress;
 import android.os.Build;
+import android.os.ParcelUuid;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -29,8 +30,10 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
-/** Foreground discovery and user-initiated visibility. No guest commands go to Android's controller. */
+/** Foreground discovery, visibility and a single LE client. No HCI passthrough. */
 final class BluetoothLink {
     private static final String TAG = "iDroidBluetooth";
     // The rate limit survives a temporary loss of focus.
@@ -90,7 +93,8 @@ final class BluetoothLink {
     private final LocalSocket bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
     private final LocalServerSocket listener;
     private volatile boolean closed;
-    private LocalSocket current, le, classic, visibility;
+    private LocalSocket current, le, classic, visibility, gatt;
+    private final BluetoothDiscovery.Peers<Peripheral> peers = new BluetoothDiscovery.Peers<>();
     private boolean awaitingAccess;
 
     private BluetoothLink(Activity activity, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing)
@@ -117,7 +121,7 @@ final class BluetoothLink {
         new Thread(this::serve, "bluetooth-discovery").start();
     }
 
-    private static void shutdown(FileDescriptor fd) {
+    static void shutdown(FileDescriptor fd) {
         if (fd == null) return;
         try { Os.shutdown(fd, OsConstants.SHUT_RDWR); } catch (ErrnoException ignored) { }
     }
@@ -133,6 +137,8 @@ final class BluetoothLink {
         if (le != null) shutdown(le.getFileDescriptor());
         if (classic != null) shutdown(classic.getFileDescriptor());
         if (visibility != null) shutdown(visibility.getFileDescriptor());
+        if (gatt != null) shutdown(gatt.getFileDescriptor());
+        peers.clear();
     }
 
     void input() {
@@ -148,6 +154,8 @@ final class BluetoothLink {
         if (!awaitingAccess || closed) return;
         if (allowed) input();
         else {
+            peers.clear();
+            if (gatt != null) shutdown(gatt.getFileDescriptor());
             discovery.pause();
             inquiry.pause();
             offers.pause();
@@ -211,13 +219,24 @@ final class BluetoothLink {
         p.events = (short) OsConstants.POLLIN;
         StructPollfd[] fds = {p};
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
-        // 'P' on power-on, 'I' for Inquiry, 'V' for the visibility action.
+        // 'P' on power-on, 'I' for Inquiry, 'V' for visibility, 'G' for GATT.
         // A silent connection is LE. Ignore transient filter changes.
-        boolean classicRequest = Os.poll(fds, 350) != 0;
-        if (classicRequest) {
-            byte[] msg = new byte[2];
-            if (closed || (p.revents & OsConstants.POLLIN) == 0
-                    || Os.read(fd, msg, 0, msg.length) != 1) return false;
+        boolean explicit = Os.poll(fds, 350) != 0;
+        if (explicit) {
+            byte[] msg = new byte[9];
+            if (closed || (p.revents & OsConstants.POLLIN) == 0) return false;
+            int length = Os.read(fd, msg, 0, msg.length);
+            if (length > 0 && msg[0] == 'G') {
+                synchronized (this) {
+                    if (closed || gatt != null || Os.poll(fds, 0) != 0) return false;
+                    Peripheral target = peers.take(msg, length, SystemClock.elapsedRealtime());
+                    if (target == null) return false;
+                    gatt = peer;
+                    new Thread(() -> connect(peer, fds, target), "ble-gatt").start();
+                    return true;
+                }
+            }
+            if (length != 1) return false;
             if (msg[0] == 'V') {
                 synchronized (this) {
                     if (closed || visibility != null || !offer.hasInput()) return false;
@@ -226,7 +245,9 @@ final class BluetoothLink {
                 new Thread(() -> offerVisibility(peer, fds, offer), "bt-visibility").start();
                 return true;
             }
-            if (msg[0] == 'P' && scanner(activity) == null) {
+            if (msg[0] == 'P') {
+                synchronized (this) { peers.clear(); }
+                if (scanner(activity) != null) return false;
                 if (request.hasInput()) {
                     requestAccess();
                 } else {
@@ -239,16 +260,17 @@ final class BluetoothLink {
         }
         synchronized (this) {
             if (closed) return false;
-            if (classicRequest) {
+            if (explicit) {
                 // A skipped inquiry consumes the tap but no radio-start slot.
                 if (!inquiry.consume(search) || classic != null) return false;
                 classic = peer;
             } else {
                 if (le != null || !discovery.reserve(request)) return false;
+                peers.begin(SystemClock.elapsedRealtime());
                 le = peer;
             }
         }
-        new Thread(() -> scan(peer, fds, classicRequest), classicRequest ? "bt-inquiry" : "ble-scan").start();
+        new Thread(() -> scan(peer, fds, explicit), explicit ? "bt-inquiry" : "ble-scan").start();
         return true;
     }
 
@@ -300,6 +322,32 @@ final class BluetoothLink {
         }
     }
 
+    private static final class Peripheral {
+        final BluetoothDevice device;
+        final List<ParcelUuid> services = new ArrayList<>();
+
+        Peripheral(BluetoothDevice device, ScanRecord record) {
+            this.device = device;
+            if (record.getServiceUuids() != null) {
+                for (ParcelUuid id : record.getServiceUuids()) {
+                    if (BluetoothAttributes.custom(id.getUuid())) services.add(id);
+                }
+            }
+        }
+    }
+
+    private void connect(LocalSocket peer, StructPollfd[] fds, Peripheral target) {
+        try (LocalSocket owned = peer) {
+            if (closed) return;
+            BluetoothGattClient client = new BluetoothGattClient(owned.getFileDescriptor(), target.services);
+            client.run(activity.getApplicationContext(), target.device, fds);
+        } catch (ErrnoException | IOException | RuntimeException e) {
+            // Closing this socket reports failure or disconnection to bluetoothd.
+        } finally {
+            synchronized (this) { gatt = null; }
+        }
+    }
+
     private void scanLe(FileDescriptor fd, StructPollfd[] fds) throws ErrnoException {
         BluetoothLeScanner scanner = scanner(activity);
         if (scanner == null || closed) return;
@@ -318,12 +366,19 @@ final class BluetoothLink {
                     ScanRecord record = result.getScanRecord();
                     BluetoothDevice device = result.getDevice();
                     if (record == null || device == null) return;
-                    // Android 12-14 has no public address type. For discovery
-                    // only, use the public-address encoding on those releases.
+                    // Android 12-14 has no public address type. Use the public
+                    // encoding in iOS and retain the real device for connectGatt.
                     int addressType = Build.VERSION.SDK_INT >= 35 ? device.getAddressType() : 0;
                     byte[] packet = BluetoothDiscovery.record(MacAddress.fromString(device.getAddress()).toByteArray(),
                             addressType, result.isConnectable(), result.getRssi(), record.getBytes());
-                    if (packet != null) Os.write(fd, packet, 0, packet.length);
+                    if (packet == null) return;
+                    synchronized (BluetoothLink.this) {
+                        if (closed || stopped || le == null || le.getFileDescriptor() != fd) return;
+                        if (Os.write(fd, packet, 0, packet.length) == packet.length && result.isConnectable()) {
+                            Peripheral target = new Peripheral(device, record);
+                            if (!target.services.isEmpty()) peers.add(packet, target);
+                        }
+                    }
                 } catch (ErrnoException | IOException | RuntimeException ignored) {
                     // A late callback or a full socket drops this record. Never log device data.
                 }

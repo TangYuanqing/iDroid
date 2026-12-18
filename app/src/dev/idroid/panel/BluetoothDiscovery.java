@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -125,6 +126,45 @@ final class BluetoothDiscovery {
         packet[8] = (byte) rssi;
         System.arraycopy(ad, 0, packet, 9, ad.length);
         return packet;
+    }
+
+    // Keep the platform's actual scan result, including the private address
+    // type. No lookup of arbitrary guest-supplied addresses. One successful
+    // selection consumes this foreground scan, even if the device is gone.
+    static final class Peers<T> {
+        private final HashMap<Long, T> entries = new HashMap<>();
+        private long start, until;
+
+        void begin(long now) {
+            entries.clear();
+            start = now;
+            until = now + SCAN_MS + 2000;
+        }
+
+        void clear() {
+            entries.clear();
+            until = 0;
+        }
+
+        private static long key(byte[] p, int start) {
+            long key = 0;
+            for (int i = 0; i < 7; i++) key = (key << 8) | (p[start + i] & 255);
+            return key;
+        }
+
+        void add(byte[] report, T peer) {
+            if (until == 0 || report.length < 8 || report[7] != 1 || peer == null) return;
+            if (entries.size() < 64) entries.put(key(report, 0), peer);
+        }
+
+        T take(byte[] request, int length, long now) {
+            if (now < start || now >= until) clear();
+            // The receive buffer has an extra byte to detect oversized packets.
+            if (length != 8 || request.length < length || request[0] != 'G') return null;
+            T match = entries.get(key(request, 1));
+            if (match != null) clear();
+            return match;
+        }
     }
 
     // A Classic record contains the address, little-endian Class of Device,

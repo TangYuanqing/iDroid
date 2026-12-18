@@ -254,12 +254,13 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
   the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
 
-### Bluetooth discovery and incoming pairing
+### Bluetooth discovery, incoming pairing and GATT
 
 On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
 iPhone guest. Android asks for **Nearby devices** access on first use. If its
 radio is off, Android asks whether to turn it on. Turning Bluetooth off in
-iOS stops the guest scan and leaves Android's radio and connections alone.
+iOS stops guest scans and the guest's GATT client. Android's radio and
+other connections stay on.
 The firmware remembers the iOS switch across restarts.
 
 With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
@@ -360,8 +361,7 @@ Bluetooth in iOS and start a CoreBluetooth scan from a button. Expect
 Turn Bluetooth off in iOS and check for `poweredOff`, then switch it on and
 scan again without rebooting. Check Android's own adapter remains enabled.
 The Settings list shows only eligible accessories. Android can filter some
-beacons under `neverForLocation`. Outgoing pairing, LE connections, GATT
-and audio routing are unsupported.
+beacons under `neverForLocation`.
 
 The same HCI enable request occurs at startup and while idle. To limit radio
 use, the panel serves a request only within two seconds of user input or
@@ -371,6 +371,38 @@ to ten seconds each. On 24B156 Settings requests 5.12-second inquiries. One
 tap can start both LE and Classic discovery. Idle repeats do not restart the
 radio scan. Losing focus or ending the request stops the scan. A delayed or
 unattended app scan may return no results.
+
+#### Outgoing LE data
+
+A foreground iOS app can connect to one recently seen, connectable BLE
+peripheral that advertises a custom 128-bit primary service. Start a scan
+from a button, stop scanning on the matching result and call CoreBluetooth's
+`connect(_:options:)`. Use `discoverServices` and `discoverCharacteristics`
+to find the service and its values. For a round trip, have a Mac advertise
+the service with `CBPeripheralManager`. Write a challenge with response,
+read a fresh value from the Mac, then subscribe to notifications and send
+each received value back in a write. Check the bytes on both sides. Cancel
+the connection when done, including if the peripheral disappears during
+setup. A new attempt needs a fresh scan.
+
+On 24B156 the daemon uses a one-entry filter accept list and LE Extended
+Create Connection. The controller sends `G`, the address in network order
+and its type over a separate panel socket. The panel selects the actual
+Android scan result from the last foreground scan, valid for 12 seconds
+from scan start. It consumes that scan on selection, skips existing Android
+GATT links and calls `connectGatt` without auto-connect. A `Y` reply requires
+both a physical connection and a matching usable service. If setup fails,
+Android releases its client. The virtual initiation remains cancellable as
+if the peer were out of range. There are no automatic Android retries.
+
+The panel maps the advertised services to a small ATT table on LE handle
+2, separate from the temporary Classic pairing handle. The socket carries
+one ATT packet per message. The bearer uses MTU 23 and supports reads,
+writes with response and notifications (up to 20 bytes per write or
+notification). Characteristic values come from Android GATT callbacks.
+The panel drops the client on loss of focus, disconnect, reset, a stalled
+operation or 60 seconds of inactivity. Classic reconnection from Settings,
+outgoing pairing, audio profiles and system file transfer are unsupported.
 
 ## Guest networking
 

@@ -42,10 +42,12 @@ struct Controller {
   bool inquiry_complete = true, results[3] = {true, true, false};
   bool pairing_events = false;
   bool scanning = false, meta_events = false, reports = false;
+  bool enhanced_complete = false, listed = false;
+  uint8_t filter[7]{};
   Clock::time_point inquiry = never;
 
   // Command Complete contains one status byte followed by at most 251
-  // bytes of return parameters. No outgoing connections or data plane.
+  // bytes of return parameters.
   unsigned command(unsigned opcode, const uint8_t* p, unsigned n, uint8_t* event) {
     event[0] = 4;
     event[1] = 0x0e;
@@ -92,7 +94,7 @@ struct Controller {
           // 24B156 skips LE setup as well if Inquiry/Cancel are missing.
           data[0] = 0x23;   // Inquiry, Inquiry Cancel, Disconnect
           data[1] = 0x0f;   // inbound connection and link key replies
-          data[2] = 0x08;   // Remote Name Request
+          data[2] = 0x88;   // Remote Name Request, Read Remote Version
           data[5] = 0xc0;   // Set Event Mask, Reset
           data[7] = 0xc3;   // local name and scan enable
           data[9] = 0x03;   // class of device
@@ -106,9 +108,10 @@ struct Controller {
           data[20] = 0x08;  // IO capability negative reply
           data[24] = 0x40;  // LE host support
           data[25] = 0x17;  // LE event mask, buffer, local features, random address
-          data[26] = 0xcc;  // LE scan parameters/enable, empty filter list
-          data[27] = 0x80;  // LE Rand
+          data[26] = 0xec;  // LE scan, cancel creation, filter list
+          data[27] = 0xa3;  // LE Rand, read remote features, add/remove filter entry
           data[28] = 0x08;  // LE supported states
+          data[37] = 0x80;  // LE Extended Create Connection
           event[2] += 64;
         }
         break;
@@ -151,7 +154,10 @@ struct Controller {
         }
         break;
       case 0x2001:
-        if (required(8)) reports = p[0] & 2;
+        if (required(8)) {
+          reports = p[0] & 2;
+          enhanced_complete = p[1] & 2;
+        }
         break;
       case 0x0c13: write(name, sizeof name); break;
       case 0x0c14: read(name, sizeof name); break;
@@ -175,15 +181,29 @@ struct Controller {
         break;
       case 0x2003: case 0x201c:
         if (required(0)) {
-          if (opcode == 0x201c) data[0] = 0x30;  // passive and active scanning
+          if (opcode == 0x201c) {
+            data[0] = 0x70;  // passive and active scanning, initiating
+            data[2] = 0xc0;  // scanning while initiating
+            data[3] = 0x03;  // scanning as central
+          }
           event[2] += 8;
         }
         break;
       case 0x2005: required(6); break;
       case 0x200f:
-        if (required(0)) ++event[2];
+        if (required(0)) { data[0] = 1; ++event[2]; }
         break;
-      case 0x2010: required(0); break;
+      case 0x2010:
+        if (required(0)) listed = false;
+        break;
+      case 0x2011: case 0x2012:  // one typed address in the filter accept list
+        if (!required(7) || p[0] > 1) status = 0x12;
+        else if (opcode == 0x2011) {
+          if (listed && memcmp(filter, p, 7)) status = 7;
+          else { memcpy(filter, p, 7); listed = true; }
+        } else if (!listed || memcmp(filter, p, 7)) status = 0x02;
+        else listed = false;
+        break;
       case 0x2018:
         if (required(0)) {
           if (getrandom(data, 8, 0) != 8) status = 3;
@@ -249,9 +269,9 @@ struct Controller {
   bool inquiring() const { return inquiry != never && results[inquiry_mode]; }
 };
 
-// Separate connections for power, each scan and the visibility offer.
+// Separate connections for power, each scan, the visibility offer and GATT.
 // A closing peer ends a scan. Android never sends HCI commands.
-int connect_panel(char notice = 0) {
+int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (!socket_path || strlen(socket_path) >= sizeof addr.sun_path) return -1;
@@ -260,9 +280,15 @@ int connect_panel(char notice = 0) {
   if (fd < 0) return -1;
   ucred peer{};
   socklen_t size = sizeof peer;
+  uint8_t request[8] = {uint8_t(notice)};
+  if (target) {
+    std::reverse_copy(target + 1, target + 7, request + 1);
+    request[7] = target[0];
+  }
+  ssize_t length = target ? 8 : 1;
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
-      (notice && send(fd, &notice, 1, MSG_NOSIGNAL) != 1)) {
+      (notice && send(fd, request, length, MSG_NOSIGNAL) != length)) {
     close(fd);
     return -1;
   }
@@ -497,6 +523,111 @@ struct Inbound {
   }
 };
 
+// One outgoing LE link (handle 2), separate from the temporary Classic
+// pairing handle. The panel exchanges complete ATT PDUs, never raw HCI.
+// Vol 4 E, 5.4, 7.7.65, 7.8.66 and Vol 3 A, 2.1 (fixed ATT channel).
+struct Central {
+  enum { Idle, Initiating, Connected } stage = Idle;
+  int panel = -1;
+  uint8_t peer[7]{};
+  Clock::time_point deadline = never;
+
+  void reset() {
+    if (panel >= 0) close(std::exchange(panel, -1));
+    stage = Idle;
+    deadline = never;
+  }
+
+  bool complete(int events, uint8_t error) {
+    uint8_t result[34] = {4, 62, 31, 10, error, 2};
+    memcpy(result + 8, peer, sizeof peer);
+    result[27] = 24;  // virtual interval 30 ms, no latency
+    result[31] = 72;  // supervision timeout in 10 ms units
+    if (error) reset();
+    else { stage = Connected; deadline = never; }
+    return send_event(events, result, sizeof result);
+  }
+
+  bool end(int events, uint8_t reason) {
+    // No matching ATT endpoint: treat the peer as out of range. 24B156
+    // aborts bluetoothd on an unsolicited failed Enhanced Connection Complete.
+    // Release the real client immediately. Only the virtual procedure waits
+    // for LE Create Connection Cancel or Reset, with no Android retries.
+    if (stage == Initiating) {
+      if (panel >= 0) close(std::exchange(panel, -1));
+      deadline = never;
+      return true;
+    }
+    reset();
+    uint8_t down[] = {4, 5, 4, 0, 2, 0, reason};
+    return send_event(events, down, sizeof down);
+  }
+
+  bool command(int events, const Controller& state, unsigned op, const uint8_t* p, unsigned n) {
+    auto status = [&](uint8_t error) {
+      uint8_t reply[] = {4, 15, 4, error, 1, uint8_t(op), uint8_t(op >> 8)};
+      return send_event(events, reply, sizeof reply);
+    };
+    if (op == 0x041d || op == 0x2016) {
+      if (n != 2) return status(0x12);
+      if (stage != Connected || p[0] != 2 || p[1]) return status(2);
+      if (!status(0)) return false;
+      // Describe the virtual ATT endpoint. Public Android GATT APIs do not
+      // report the physical device's controller version or link features.
+      constexpr uint8_t version[] = {4, 12, 8, 0, 2,0, 9, 0xff,0xff, 0,0};
+      constexpr uint8_t features[15] = {4, 62, 12, 4, 0, 2,0};
+      return op == 0x041d ? send_event(events, version, sizeof version)
+                          : send_event(events, features, sizeof features);
+    }
+    if (op == 0x0406) {
+      if (n != 3) return status(0x12);
+      if (stage != Connected) return status(2);
+      return status(0) && end(events, 0x16);
+    }
+    if (op == 0x200e) {
+      uint8_t reply[] = {4, 14, 4, 1, 14, 32, 0};
+      if (n) reply[6] = 0x12;
+      else if (stage != Initiating) reply[6] = 0x0c;
+      return send_event(events, reply, sizeof reply) && (reply[6] || complete(events, 2));
+    }
+    // 24B156 uses Extended Create Connection with a one-peer accept
+    // list. Neither adding an address nor scanning may start a connection.
+    if (n < 10 || p[0] > 1 || p[1] > 3 || p[2] > 1 ||
+        !p[9] || p[9] > 7 || n != 10u + 16u * __builtin_popcount(p[9])) return status(0x12);
+    if (stage != Idle || !state.meta_events || !state.enhanced_complete || (p[0] && !state.listed))
+      return status(0x0c);
+    if (!status(0)) return false;
+    memcpy(peer, p[0] ? state.filter : p + 2, sizeof peer);
+    stage = Initiating;
+    panel = connect_panel('G', peer);
+    if (panel >= 0) deadline = Clock::now() + std::chrono::seconds(15);
+    return true;
+  }
+
+  bool receive(int events) {
+    uint8_t frame[9 + 23] = {2, 2, 0x20, 0, 0, 0, 0, 4, 0};
+    ssize_t n = recv(panel, frame + 9, 23, MSG_TRUNC);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return true;
+    if (n <= 0 || n > 23) return end(events, 0x13);
+    if (stage == Initiating)
+      return n == 1 && frame[9] == 'Y' ? complete(events, 0) : end(events, 0x13);
+    frame[3] = n + 4;
+    frame[5] = n;
+    return send_event(events, frame, n + 9);
+  }
+
+  bool acl(int events, const uint8_t* p) {
+    if (stage != Connected || p[1] != 2 || (p[2] & 15)) return true;
+    constexpr uint8_t credit[] = {4, 19, 5, 1, 2, 0, 1, 0};
+    if (!send_event(events, credit, sizeof credit)) return false;
+    // With ATT_MTU 23 every supported request fits one ACL packet.
+    if ((p[2] != 0 && p[2] != 0x20) || p[3] < 5 || p[3] > 27 ||
+        p[5] + 4 != p[3] || p[6]) return end(events, 0x13);
+    if (p[7] != 4 || p[8]) return true;
+    return send(panel, p + 9, p[5], MSG_NOSIGNAL) == p[5] || end(events, 0x13);
+  }
+};
+
 struct Transport { int commands, events; };
 
 void* serve(void* opaque) {
@@ -512,6 +643,7 @@ void* serve(void* opaque) {
   int scan = -1, inquiry = -1, visibility = -1;
   bool offered = false, waiting = false;
   Inbound inbound;
+  Central central;
   auto end_offer = [&] {
     if (visibility >= 0) close(std::exchange(visibility, -1));
     waiting = false;
@@ -543,12 +675,22 @@ void* serve(void* opaque) {
         if (timeout < 0 || left < timeout) timeout = left;
       }
     }
+    if (central.deadline != never) {
+      auto now = Clock::now();
+      if (now >= central.deadline) {
+        if (!central.end(events, 0x08)) break;
+      } else {
+        int left = std::chrono::ceil<std::chrono::milliseconds>(central.deadline - now).count();
+        if (timeout < 0 || left < timeout) timeout = left;
+      }
+    }
     pollfd fds[] = {{commands, POLLIN, 0}, {scan, POLLIN, 0}, {events, 0, 0},
-                    {inquiry, POLLIN, 0}, {visibility, POLLIN, 0}};
-    int r = poll(fds, 5, timeout);
+                    {inquiry, POLLIN, 0}, {visibility, POLLIN, 0}, {central.panel, POLLIN, 0}};
+    int r = poll(fds, 6, timeout);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 || fds[2].revents) break;
     if (!fds[0].revents) {
+      if (fds[5].revents && !central.receive(events)) break;
       if (fds[4].revents) {
         uint8_t record[9 + 248];
         ssize_t n = recv(visibility, record, sizeof record, MSG_TRUNC);
@@ -587,15 +729,33 @@ void* serve(void* opaque) {
       }
       continue;
     }
-    size_t need = have < 4 ? 4 : 4 + packet[3];
+    size_t need = have < 4 ? 4 : 4 + packet[3] + (packet[0] == 2);
     ssize_t n = read(commands, packet + have, need - have);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     have += n;
+    if (packet[0] == 2) {
+      if (have < 4) continue;
+      if (packet[3] > 251 || (have >= 5 && packet[4])) break;
+      if (have < 5u + packet[3]) continue;
+      if (!central.acl(events, packet)) break;
+      have = 0;
+      continue;
+    }
     if (packet[0] != 1) break;
     if (have < 4 || have < 4u + packet[3]) continue;
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
+    if (op == 0x2043 || op == 0x200e || op == 0x041d || op == 0x2016 ||
+        (op == 0x0406 && packet[3] == 3 && packet[4] == 2 && !packet[5])) {
+      if (!central.command(events, state, op, packet + 4, packet[3])) break;
+      have = 0;
+      continue;
+    }
+    if (op == 0x0c35) {  // Host Number Of Completed Packets has no reply
+      have = 0;
+      continue;
+    }
     if (Inbound::handles(op)) {
       bool pending = inbound.stage != Inbound::Idle;
       if (!inbound.command(events, visibility, op, packet + 4, packet[3])) break;
@@ -606,6 +766,7 @@ void* serve(void* opaque) {
     bool active = state.discovering();
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
+    if (op == 0x0c03 && !event[6]) central.reset();
     if (!send_event(events, event, size)) break;
     // Opening Bluetooth settings on 24B156 enables page scan and starts
     // Inquiry in either order. Page scan is not discoverability. Offer a
@@ -640,6 +801,7 @@ void* serve(void* opaque) {
   if (scan >= 0) close(scan);
   if (inquiry >= 0) close(inquiry);
   if (visibility >= 0) close(visibility);
+  central.reset();
   close(commands);
   close(events);
   return nullptr;

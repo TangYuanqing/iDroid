@@ -123,6 +123,33 @@ public final class BluetoothDiscoveryTest {
         check(window.sawClassicLink("computer"));
 
         byte[] address = {1,2,3,4,5,6};
+        BluetoothDiscovery.Peers<String> peers = new BluetoothDiscovery.Peers<>();
+        byte[] connect = {'G',1,2,3,4,5,6,1,0};
+        byte[] peer = {1,2,3,4,5,6,1,1};
+        peers.add(peer, "stale");
+        check(peers.take(connect, 8, 1) == null);
+        peers.begin(100);
+        peers.add(new byte[]{1,2,3,4,5,6,1,0}, "beacon");
+        check(peers.take(connect, 8, 102) == null);
+        peers.add(peer, "computer");
+        check(peers.take(connect, 7, 103) == null);
+        check(peers.take(connect, 9, 103) == null);
+        check(peers.take(new byte[]{'G',1,2,3,4,5,6,0}, 8, 103) == null);
+        check(peers.take(new byte[]{'G',1,2,3,4,5,7,1}, 8, 104) == null);
+        check("computer".equals(peers.take(connect, 8, 105)));
+        peers.add(peer, "duplicate");
+        check(peers.take(connect, 8, 106) == null);
+        peers.begin(200);
+        peers.add(peer, "old scan");
+        peers.begin(300);
+        check(peers.take(connect, 8, 301) == null);
+        peers.add(peer, "expired");
+        check(peers.take(connect, 8, 12_300) == null);
+        peers.begin(13_000);
+        peers.add(peer, "lost focus");
+        peers.clear();
+        check(peers.take(connect, 8, 13_001) == null);
+
         byte[] ad = {2,1,6};
         check(Arrays.equals(BluetoothDiscovery.record(address, 1, true, -59, ad),
                 new byte[]{1,2,3,4,5,6,1,1,-59,2,1,6}));

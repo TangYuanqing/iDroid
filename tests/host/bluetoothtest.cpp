@@ -108,7 +108,7 @@ int main() {
   assert(command(0x0c14).size() == 255);
   assert(command(0xfce2, Bytes(251, 7)).size() == 258);
   command(0xfce2, Bytes(252), 0x12);
-  command(0x200d, {}, 1);  // no LE connections
+  command(0x200d, {}, 1);  // this firmware uses Extended Create Connection
   command(0xfe29, {1}, 0x12);
   command(0xfe29, {2,0,0,0,0,0,0,0,0}, 0x12);
   command(0x200b, {1,32,0,64,0,0,0}, 0x12);
@@ -425,6 +425,105 @@ int main() {
   power_on();
   command(0x0c03);
   assert(!ready(server, 25));  // a reset alone never asks for permission
+  command(0x0c01, {0,0,0,0,0,0,0,32});
+  command(0x2001, {2,2,0,0,0,0,0,0});
+  assert(command(0x200f).back() == 1);
+  Bytes create{1,0x43,0x20,42, 1,1,0,0,0,0,0,0,0,3};
+  for (int i = 0; i < 2; ++i)
+    create.insert(create.end(), {48,0,48,0,8,0,24,0,0,0,72,0,0,0,0,0});
+  auto initiate = [&](uint8_t status) {
+    send_bytes(tx, create);
+    assert(event(rx) == Bytes({4,15,4,status,1,0x43,0x20}));
+    if (status) return -1;
+    assert(ready(server));
+    int fd = accept(server, nullptr, nullptr);
+    Bytes p(9);
+    assert(fd >= 0 && ready(fd) && read(fd, p.data(), p.size()) == 8);
+    assert(p == Bytes({'G',1,2,3,4,5,6,1,0}));
+    return fd;
+  };
+  create[13] = 0;  // missing initiating PHY
+  initiate(0x12);
+  create[13] = 1;  // two parameter blocks for one PHY
+  initiate(0x12);
+  create[13] = 3;
+  initiate(0x0c);
+  command(0x2011, {2,6,5,4,3,2,1}, 0x12);
+  command(0x2011, {1,6,5,4,3,2,1});
+  command(0x2011, {1,6,5,4,3,2,2}, 7);
+  assert(!ready(server, 25));
+  int link = initiate(0);
+  assert(!ready(rx, 25));  // wait for real connection and service discovery
+  initiate(0x0c);
+  command(0x200e);
+  assert(event(rx)[4] == 2);
+  ended(link);
+  link = initiate(0);
+  send_bytes(link, {'Y',1});
+  ended(link);
+  assert(!ready(rx, 25) && !ready(server, 25));  // unavailable, no retry
+  initiate(0x0c);
+  command(0x200e);
+  assert(event(rx)[4] == 2);
+  command(0x200e, {}, 0x0c);
+  link = initiate(0);
+  close(link);  // no matching advertised service
+  assert(!ready(rx, 25));
+  command(0x200e);
+  assert(event(rx)[4] == 2);
+  link = initiate(0);
+  send_bytes(link, {'Y'});
+  auto up = event(rx);
+  assert(up.size() == 34 && up[1] == 62 && up[3] == 10 && up[4] == 0 && up[5] == 2);
+  assert(Bytes(up.begin() + 8, up.begin() + 15) == Bytes({1,6,5,4,3,2,1}));
+  command(0x200e, {}, 0x0c);
+  command(0x2010);
+  send_bytes(tx, {1,0x1d,4,2,1,0});
+  assert(event(rx) == Bytes({4,15,4,2,1,0x1d,4}));  // wrong handle
+  send_bytes(tx, {1,0x1d,4,2,2,0});
+  assert(event(rx) == Bytes({4,15,4,0,1,0x1d,4}));
+  assert(event(rx) == Bytes({4,12,8,0,2,0,9,255,255,0,0}));
+  send_bytes(tx, {1,0x16,32,2,2,0});
+  assert(event(rx) == Bytes({4,15,4,0,1,0x16,32}));
+  assert(event(rx) == Bytes({4,62,12,4,0,2,0,0,0,0,0,0,0,0,0}));
+  send_bytes(tx, {2,2,0x20,7,0,3,0,6,0,10,3,0});  // no SMP passthrough
+  assert(event(rx) == Bytes({4,19,5,1,2,0,1,0}));
+  assert(!ready(link, 25));
+  send_bytes(tx, {2,2,0x20,7});
+  send_bytes(tx, {0,3,0,4,0,10,3,0});
+  assert(event(rx) == Bytes({4,19,5,1,2,0,1,0}));
+  Bytes payload(6);
+  assert(ready(link) && read(link, payload.data(), 6) == 3 && payload == Bytes({10,3,0,0,0,0}));
+  send_bytes(link, {11,42,43});
+  Bytes acl(12);
+  assert(ready(rx) && read(rx, acl.data(), acl.size()) == 12);
+  assert(acl == Bytes({2,2,0x20,7,0,3,0,4,0,11,42,43}));
+  send_bytes(tx, {1,6,4,3,2,0,0x13});
+  assert(event(rx) == Bytes({4,15,4,0,1,6,4}));
+  assert(event(rx) == Bytes({4,5,4,0,2,0,0x16}));
+  ended(link);
+  initiate(0x0c);
+  create[4] = 0;  // direct address, no filter entry
+  for (int i = 0; i < 7; ++i) create[6 + i] = up[8 + i];
+  link = initiate(0);
+  send_bytes(link, {'Y'});
+  assert(event(rx) == up);
+  send_bytes(tx, {2,2,0x20,7,0,4,0,4,0,10,3,0});  // inconsistent L2CAP length
+  assert(event(rx) == Bytes({4,19,5,1,2,0,1,0}));
+  assert(event(rx) == Bytes({4,5,4,0,2,0,0x13}));
+  ended(link);
+  link = initiate(0);
+  send_bytes(link, {'Y'});
+  assert(event(rx) == up);
+  send_bytes(link, Bytes(24, 11));  // oversized ATT must not be truncated
+  assert(event(rx) == Bytes({4,5,4,0,2,0,0x13}));
+  ended(link);
+  create[4] = 1;
+  command(0x2011, {1,6,5,4,3,2,1});
+  link = initiate(0);
+  command(0x0c03);
+  ended(link);
+  assert(!ready(rx, 25));
   close(rx);
   close(tx);
   close(server);
