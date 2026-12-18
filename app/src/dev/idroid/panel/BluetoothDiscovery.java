@@ -109,6 +109,11 @@ final class BluetoothDiscovery {
             return matches(device) && classicPeers.contains(device);
         }
 
+        long waitForRoute(long now) {
+            end = now + 12_000;
+            return end;
+        }
+
         void waitForGuest(long now) {
             end = now + 30_000;
         }

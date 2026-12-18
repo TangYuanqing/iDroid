@@ -404,7 +404,7 @@ struct ClassicPairing {
   enum Stage { Idle, Paging, Request, Key, Capability, Confirm, Verify, Disconnect, Audio } stage = Idle;
   Clock::time_point deadline = never;
   uint8_t address[6]{}, name[248]{};
-  bool outgoing = false, resume = false, encrypted = false;
+  bool outgoing = false, routing = false, resume = false, encrypted = false;
   uint8_t key_size = 0;
   uint16_t flush_timeout = 0;
   // The audio sink negotiates a 1000-byte MTU. Reassemble the 251-byte
@@ -857,7 +857,14 @@ void* serve(void* opaque) {
         uint8_t record[9 + 248];
         ssize_t n = recv(visibility, record, sizeof record, MSG_TRUNC);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n == 1 && record[0] == 'R' && classic.stage == ClassicPairing::Paging) {
+        auto now = Clock::now();
+        bool paging = classic.stage == ClassicPairing::Paging && now < classic.deadline;
+        if (n == 1 && record[0] == 'B' && paging && !classic.routing) {
+          // Android bonded. Keep Create Connection cancellable and allow
+          // one bounded wait for the selected A2DP output, even on a late bond.
+          classic.routing = true;
+          classic.deadline = now + std::chrono::seconds(12);
+        } else if (n == 1 && record[0] == 'R' && paging && !classic.routing) {
           // Only a positive Link Key Request Reply can resume an existing
           // audio route. Do not import Android's list of paired devices.
           classic.resume = true;
@@ -866,7 +873,7 @@ void* serve(void* opaque) {
           if (!classic.ready(events, visibility, record[1])) break;
           if (classic.stage == ClassicPairing::Idle) end_offer();
         } else if (n > 0 && !waiting && state.pairing && state.pairing_events &&
-            (classic.stage == ClassicPairing::Idle || classic.stage == ClassicPairing::Paging)
+            (classic.stage == ClassicPairing::Idle || paging)
             && classic_record(record, n, 9)) {
           if (!classic.start(events, record, n)) break;
           if (classic.stage == ClassicPairing::Idle) end_offer();

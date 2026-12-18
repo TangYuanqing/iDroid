@@ -427,6 +427,8 @@ int main() {
   assert(!ready(server, 25));
   page();
   createClassic(0x0c);
+  send_bytes(offer, {'B'});  // cancellation still works during route selection
+  assert(!ready(rx, 25));
   command(0x0408, {5,5,4,3,2,1}, 2);
   command(0x0408, {6,5,4,3,2,1});
   assert(event(rx) == Bytes({4,3,11,2,0,0,6,5,4,3,2,1,1,0}));
@@ -437,7 +439,15 @@ int main() {
     assert(event(rx) == Bytes({4,3,11,5,0,0,6,5,4,3,2,1,1,0}));
     ended(offer);
   }
+  for (uint8_t invalid : {'B', 'R'}) {
+    page();
+    send_bytes(offer, {'B'});
+    send_bytes(offer, {invalid});  // no renewal or switch to a saved key
+    assert(event(rx) == Bytes({4,3,11,5,0,0,6,5,4,3,2,1,1,0}));
+    ended(offer);
+  }
   page();
+  send_bytes(offer, {'B'});
   send_bytes(offer, {1,2,3,4,5,6,4,4,0x24,'B'});
   assert(event(rx) == Bytes({4,3,11,0,1,0,6,5,4,3,2,1,1,0}));
   assert(event(rx) == Bytes({4,0x17,6,6,5,4,3,2,1}));

@@ -4,6 +4,7 @@
 
 #include "battery.h"
 #include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -107,6 +108,7 @@ pid_t fork_guest() {
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
+    bluetooth::audio::reset_after_fork();
     trap::reset_fd_slots_after_fork();
     path::fork_child();
     g_reaper.store(kIdle, std::memory_order_relaxed);

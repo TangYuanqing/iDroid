@@ -365,6 +365,18 @@ Sys run(bool server, int n, const uint64_t* a, uint64_t& release) {
 
 void init() { pipe = shm::make<Pipe>(); }
 
+void reset_after_fork() {
+  // Spawn file actions may close inherited descriptors. The child owns
+  // neither the parent's channel nor the right to retire the shared pipe.
+  for (auto& entry : controllers) entry = -1;
+  controller = -1;
+  provider = {};
+  channel.fd = -1;
+  channel.address = 0;
+  channel.instance = {};
+  channel.port = channel.tx = channel.rx = channel.tail = 0;
+}
+
 bool call(const char* path, int number, const uint64_t* args, Sys* result) {
   if (!pipe || (!daemon(path) && strcmp(path, "/usr/libexec/audiomxd"))) return false;
   uint64_t release = 0;

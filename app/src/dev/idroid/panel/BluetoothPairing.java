@@ -243,7 +243,8 @@ final class BluetoothPairing extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (window == null) return;
         String action = intent.getAction();
-        if (!current() || window.remaining(SystemClock.elapsedRealtime()) == 0
+        long now = SystemClock.elapsedRealtime();
+        if (!current() || window.remaining(now) == 0
                 || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
             stop();
             return;
@@ -263,18 +264,28 @@ final class BluetoothPairing extends BroadcastReceiver {
                 BluetoothAdapter adapter = BluetoothLink.adapter(activity);
                 boolean visible = adapter != null
                         && adapter.getScanMode() == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE;
-                if (window.start(device, selected != null || visible, SystemClock.elapsedRealtime())) scheduleTimeout();
+                if (window.start(device, selected != null || visible, now)) scheduleTimeout();
                 else stop();
             } else if (window.matches(device)) {
                 if (old != BluetoothDevice.BOND_BONDING || state != BluetoothDevice.BOND_BONDED) {
                     stop();
                     return;
                 }
+                if (bonded != null) return;
+                if (selected != null) {
+                    // Start a separate, one-shot A2DP wait on both ends.
+                    // The guest can still cancel while Android selects the route.
+                    if (!open() || Os.write(peer.getFileDescriptor(), new byte[]{'B'}, 0, 1) != 1) {
+                        stop();
+                        return;
+                    }
+                    startBy = window.waitForRoute(now);
+                    scheduleTimeout();
+                }
                 bonded = device;
-                if (selected != null) startBy = SystemClock.elapsedRealtime() + 12_000;
                 if (focused) offer();
             }
-        } catch (RuntimeException unavailable) {
+        } catch (ErrnoException | IOException | RuntimeException unavailable) {
             stop();
         }
     }

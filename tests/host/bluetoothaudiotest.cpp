@@ -160,22 +160,27 @@ static Id round_trip(int controller, Id provider, Id previous, int pid) {
   assert(connect(client, 0, instance, keys[1]) == -d::EACCES_);
   assert(connect(client, 1, instance, keys[1]) == -d::ENOTSUP_);
 
-  int gate[2];
-  assert(pipe(gate) == 0);
+  int fd = connect(server, 1, instance, keys[1]);
+  assert(fd >= 0);
+  uint8_t* mem = rings(server, fd);
+  assert(invoke(server, B___channel_sync, fd, 3) == -d::EINVAL_);
   int task = ipc::task_create_for_spawn(pid, ipc::current_task());
   assert(task >= 0);
   fileport::before_fork();
   pid_t child = fork();
+  if (!child) audio::reset_after_fork();
   fileport::after_fork(child == 0);
   assert(child >= 0);
   if (!child) {
+    // Simulate CLOEXEC_DEFAULT before opening the client's own channel.
+    assert(invoke(server, B___channel_sync, fd, 0) == -d::EBADF_);
+    assert(invoke(server, B___nexus_destroy, controller, ptr(&instance), 16) == -d::EBADF_);
+    drop(fd);
+    drop(controller);
     ipc::become_task(task);
-    close(gate[1]);
-    char byte;
-    assert(read(gate[0], &byte, 1) == 1);
-    int fd = connect(client, 0, instance, keys[0]);
+    fd = connect(client, 0, instance, keys[0]);
     assert(fd >= 0);
-    uint8_t* mem = rings(client, fd);
+    mem = rings(client, fd);
     for (unsigned i = 1; i <= 24; ++i) {
       transfer(client, fd, mem, true, i);
       transfer(client, fd, mem, false, i + 42);
@@ -183,13 +188,6 @@ static Id round_trip(int controller, Id provider, Id previous, int pid) {
     drop(fd);
     _exit(0);
   }
-  close(gate[0]);
-  int fd = connect(server, 1, instance, keys[1]);
-  assert(fd >= 0);
-  uint8_t* mem = rings(server, fd);
-  assert(invoke(server, B___channel_sync, fd, 3) == -d::EINVAL_);
-  assert(write(gate[1], "*", 1) == 1);
-  close(gate[1]);
   for (unsigned i = 1; i <= 24; ++i) {
     transfer(server, fd, mem, false, i);
     transfer(server, fd, mem, true, i + 42);

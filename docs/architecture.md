@@ -461,9 +461,10 @@ inquiry. The controller sends `C` and the selected address on a fresh
 socket. A new Android bond requires a named audio/video device reported
 by the panel's own Classic search within 45 seconds and fresh input after
 the sighting. The panel uses the observed Android device, checks the
-adapter is idle and starts one BR/EDR bond. It waits up to 12 seconds
-after bonding for Android to connect the selected A2DP output. Cancelling
-ends the guest request. Android can still finish the physical pairing.
+adapter is idle and starts one BR/EDR bond. On success it sends `B` once.
+This replaces the 45-second paging deadline on both sides with a 12-second
+wait for Android to connect the selected A2DP output. Cancelling ends the
+guest request. Android can still finish the physical pairing.
 
 Only the selected device can complete this exchange. With an existing
 Android bond, a tap after the local output report permits a new guest

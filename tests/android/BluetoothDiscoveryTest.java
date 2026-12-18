@@ -104,6 +104,14 @@ public final class BluetoothDiscoveryTest {
         window.waitForGuest(20_000);
         check(window.remaining(49_999) == 1 && window.remaining(50_000) == 0);
 
+        // Android bonds at 40 s and routes A2DP at 47 s, past the original
+        // paging deadline but within the separate 12 s route window.
+        window = new BluetoothDiscovery.BondWindow<>(45, 0);
+        check(window.start("headset", true, 0));
+        check(window.waitForRoute(40_000) == 52_000);
+        check(window.matches("headset") && window.remaining(47_000) == 5_000);
+        check(window.remaining(52_000) == 0);
+
         // A headset can reconnect after the computer's Classic ACL event,
         // either before BOND_BONDING or while iOS is asking for confirmation.
         window = new BluetoothDiscovery.BondWindow<>(45, 0);
