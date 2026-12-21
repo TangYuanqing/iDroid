@@ -50,6 +50,16 @@ set SNDBUF 50000 of a stream socket: r=0 errno=0
 SNDLOWAT of a new stream socket: r=0 len=4 value=2048
 set SNDLOWAT 4096 of a stream socket: r=0 errno=0
 SNDLOWAT of the stream socket after 4096: r=0 len=4 value=4096
+stream pair: 1
+set RCVLOWAT 4096 of the receiving end: r=0 errno=0
+send 3000 bytes: 1
+readable, 3000 bytes of a mark of 4096: 0
+set RCVBUF 2048 of the receiving end: r=0 errno=0
+RCVLOWAT after RCVBUF 2048: r=0 len=4 value=2048
+readable after RCVBUF 2048: 1
+set RCVBUF 50000 of the receiving end: r=0 errno=0
+RCVLOWAT after RCVBUF 50000: r=0 len=4 value=2048
+readable after RCVBUF 50000: 1
 ERROR of a closed descriptor: r=-1 errno=9
 set NOSIGPIPE on a closed descriptor: r=-1 errno=9
 end: reached

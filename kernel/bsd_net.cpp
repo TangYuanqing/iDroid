@@ -2803,9 +2803,14 @@ Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
   if (m && socket_meta(fd, false) == m) {
     m->buf_size[which].store(value, std::memory_order_relaxed);
-    // A smaller buffer lowers the low-water mark to its size, and it stays so (socket_lowat).
+    // A smaller buffer lowers the low-water mark to its size, and it stays so (socket_lowat);
+    // the host waits for the receive mark too.
     int32_t mark = m->lowat[which].load(std::memory_order_relaxed);
-    if ((mark ? mark : kLowatDefault[which]) > value) m->lowat[which].store(value, std::memory_order_relaxed);
+    if ((mark ? mark : kLowatDefault[which]) > value) {
+      if (which && setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &value, sizeof value))
+        return Sys::fail(d::err(errno));
+      m->lowat[which].store(value, std::memory_order_relaxed);
+    }
   }
   return Sys::ok();
 }
