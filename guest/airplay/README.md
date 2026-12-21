@@ -16,6 +16,9 @@ the Android phone's.
   before Android 10 (API 29), the plug-in declines the session and mirroring does not start.
 - **The cache patch** (`codePatches` in `tools/fwprep/cache.go`, VideoProcessing) takes HEVC
   streams past a rate control that needs each frame's statistics from Apple's encoder.
+- **Finding the receiver** takes the app's local network access (Settings → Hardware and
+  permissions → Local network, Android's `ACCESS_LOCAL_NETWORK`). Without it Android refuses
+  `mDNSResponder`'s multicast queries (`EPERM`), and Screen Mirroring keeps loading its list.
 
 ## Protocol
 
