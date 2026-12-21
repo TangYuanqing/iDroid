@@ -73,8 +73,7 @@ final class VideoEncoderLink {
             for (MediaCodecInfo entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (!isHardware(entry, mime)) continue;
                 MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
-                if (!caps.isFormatSupported(format) || Arrays.stream(caps.colorFormats).noneMatch(c -> c == NV12))
-                    continue;
+                if (!caps.isFormatSupported(format)) continue;
                 // The screen goes out as it is encoded: a moving picture is not to burst past the rate.
                 if (screen && caps.getEncoderCapabilities().isBitrateModeSupported(
                         MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))
@@ -92,9 +91,14 @@ final class VideoEncoderLink {
         }
     }
 
+    // A hardware encoder of mime that takes NV12; the size and the rates are checked on the
+    // first frame, which brings them.
     private static boolean isHardware(MediaCodecInfo entry, String mime) {
-        return entry.isEncoder() && !entry.isAlias() && entry.isHardwareAccelerated() && !entry.isSoftwareOnly()
-                && Arrays.asList(entry.getSupportedTypes()).contains(mime);
+        if (!entry.isEncoder() || entry.isAlias() || !entry.isHardwareAccelerated() || entry.isSoftwareOnly()
+                || !Arrays.asList(entry.getSupportedTypes()).contains(mime))
+            return false;
+        int[] formats = entry.getCapabilitiesForType(mime).colorFormats;
+        return Arrays.stream(formats).anyMatch(c -> c == NV12);
     }
 
     private static boolean hasHardware(String mime) {
