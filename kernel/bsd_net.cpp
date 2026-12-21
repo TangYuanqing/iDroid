@@ -195,6 +195,8 @@ struct SocketMeta {
   std::atomic<bool> multipath{false};
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
   std::atomic<int32_t> buf_size[2]{};
+  // SO_SNDLOWAT, SO_RCVLOWAT as XNU keeps them (0: never set; socket_lowat).
+  std::atomic<int32_t> lowat[2]{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -2763,6 +2765,21 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
 }
 
+// A new socket's low-water marks on XNU: one mbuf cluster to send (or the buffer, if smaller),
+// one byte to receive.
+constexpr int32_t kLowatDefault[2] = {2048, 1};
+
+// The size the guest reads as the send (0) or receive (1) buffer: what it set, or the host's.
+// -1 with errno on failure.
+int guest_buffer(int fd, int which) {
+  int value = 0;
+  socklen_t n = sizeof value;
+  if (getsockopt(fd, SOL_SOCKET, which ? SO_RCVBUF : SO_SNDBUF, &value, &n)) return -1;
+  if (auto m = socket_meta(fd, false))
+    if (int32_t asked = m->buf_size[which].load(std::memory_order_relaxed)) value = asked;
+  return value;
+}
+
 // SO_SNDBUF and SO_RCVBUF. XNU keeps the size asked for, at most kern.ipc.maxsockbuf
 // (d::kSbMax), and reads it back; it refuses a size below 1. Linux doubles what it is given
 // (its bookkeeping) within net.core.[rw]mem_max and reads that back, so the sizes set are kept
@@ -2774,10 +2791,8 @@ Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   const int which = opt == SO_RCVBUF;
   int value = 0;
   if (get) {
-    socklen_t n = sizeof value;
-    if (getsockopt(fd, SOL_SOCKET, opt, &value, &n)) return Sys::fail(d::err(errno));
-    if (auto m = socket_meta(fd, false))
-      if (int32_t asked = m->buf_size[which].load(std::memory_order_relaxed)) value = asked;
+    value = guest_buffer(fd, which);
+    if (value < 0) return Sys::fail(d::err(errno));
     return option_result(a, value);
   }
   if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
@@ -2786,7 +2801,38 @@ Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   value = std::min(value, d::kSbMax);
   auto m = socket_meta(fd, true);
   if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
-  if (m && socket_meta(fd, false) == m) m->buf_size[which].store(value, std::memory_order_relaxed);
+  if (m && socket_meta(fd, false) == m) {
+    m->buf_size[which].store(value, std::memory_order_relaxed);
+    // A smaller buffer lowers the low-water mark to its size, and it stays so (socket_lowat).
+    int32_t mark = m->lowat[which].load(std::memory_order_relaxed);
+    if ((mark ? mark : kLowatDefault[which]) > value) m->lowat[which].store(value, std::memory_order_relaxed);
+  }
+  return Sys::ok();
+}
+
+// SO_SNDLOWAT and SO_RCVLOWAT. XNU takes a mark of 1 or more, keeps it at most the buffer's
+// size, and reads it back (tests/abi/sockopt.c). Linux refuses to set the send mark
+// (ENOPROTOOPT), which Network.framework sets to a datagram's size when the datagram would
+// block, before it waits for room to send it again. So both marks are kept in the socket's
+// SocketMeta; the receive mark also goes to the host, whose readiness on a stream waits for
+// that much. Whatever the send mark, a socket is writable when the host's (epoll's) says so.
+Sys socket_lowat(int fd, const uint64_t* a, bool get, int which) {
+  const int buf = guest_buffer(fd, which);
+  if (buf < 0) return Sys::fail(d::err(errno));
+  if (get) {
+    int32_t mark = 0;
+    if (auto m = socket_meta(fd, false)) mark = m->lowat[which].load(std::memory_order_relaxed);
+    return option_result(a, std::min(mark ? mark : kLowatDefault[which], buf));
+  }
+  int value = 0;
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value < 1) return Sys::fail(d::EINVAL_);
+  value = std::min(value, buf);
+  auto m = socket_meta(fd, true);
+  if (which && setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &value, sizeof value))
+    return Sys::fail(d::err(errno));
+  if (m && socket_meta(fd, false) == m) m->lowat[which].store(value, std::memory_order_relaxed);
   return Sys::ok();
 }
 
@@ -3126,8 +3172,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoReusePort: return reuse_socket_option(fd, a, get, true);
       case kSoSndBuf: return socket_buffer(fd, a, get, SO_SNDBUF);
       case kSoRcvBuf: return socket_buffer(fd, a, get, SO_RCVBUF);
-      case kSoSndLowat: opt = SO_SNDLOWAT; break;
-      case kSoRcvLowat: opt = SO_RCVLOWAT; break;
+      case kSoSndLowat: return socket_lowat(fd, a, get, 0);
+      case kSoRcvLowat: return socket_lowat(fd, a, get, 1);
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
       case kSoError:

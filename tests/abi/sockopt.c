@@ -81,6 +81,39 @@ int main(void) {
   r = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &tv, 2);
   REC("set SNDBUF, 2 bytes", "r=%d errno=%d", r, r ? errno : 0);
 
+  // The low-water marks. Network.framework sets the send one to a datagram's size when a send
+  // would block, to hear when it fits; Linux refuses to set it (ENOPROTOOPT).
+  get_int("SNDLOWAT of a new socket", fd, SO_SNDLOWAT);
+  set_int("set SNDLOWAT 1367", fd, SO_SNDLOWAT, 1367);
+  get_int("SNDLOWAT after 1367", fd, SO_SNDLOWAT);
+  set_int("set SNDLOWAT 0", fd, SO_SNDLOWAT, 0);
+  set_int("set SNDLOWAT -1", fd, SO_SNDLOWAT, -1);
+  get_int("SNDLOWAT after 0 and -1", fd, SO_SNDLOWAT);
+  set_int("set SNDLOWAT 1 MiB", fd, SO_SNDLOWAT, 1 << 20);
+  get_int("SNDLOWAT after 1 MiB", fd, SO_SNDLOWAT);
+  set_int("set SNDBUF 10000", fd, SO_SNDBUF, 10000);
+  get_int("SNDLOWAT after SNDBUF 10000", fd, SO_SNDLOWAT);
+  set_int("set SNDBUF 50000 again", fd, SO_SNDBUF, 50000);
+  get_int("SNDLOWAT after SNDBUF 50000 again", fd, SO_SNDLOWAT);
+  errno = 0;
+  r = setsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &tv, 2);
+  REC("set SNDLOWAT, 2 bytes", "r=%d errno=%d", r, r ? errno : 0);
+  get_int("RCVLOWAT of a new socket", fd, SO_RCVLOWAT);
+  set_int("set RCVLOWAT 100", fd, SO_RCVLOWAT, 100);
+  get_int("RCVLOWAT after 100", fd, SO_RCVLOWAT);
+  set_int("set RCVLOWAT 0", fd, SO_RCVLOWAT, 0);
+  set_int("set RCVLOWAT -1", fd, SO_RCVLOWAT, -1);
+  get_int("RCVLOWAT after 0 and -1", fd, SO_RCVLOWAT);
+  set_int("set RCVBUF 20000", fd, SO_RCVBUF, 20000);
+  set_int("set RCVLOWAT 1 MiB", fd, SO_RCVLOWAT, 1 << 20);
+  get_int("RCVLOWAT after 1 MiB", fd, SO_RCVLOWAT);
+  int stream = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  set_int("set SNDBUF 50000 of a stream socket", stream, SO_SNDBUF, 50000);
+  get_int("SNDLOWAT of a new stream socket", stream, SO_SNDLOWAT);
+  set_int("set SNDLOWAT 4096 of a stream socket", stream, SO_SNDLOWAT, 4096);
+  get_int("SNDLOWAT of the stream socket after 4096", stream, SO_SNDLOWAT);
+  close(stream);
+
   close(fd);
   get_int("ERROR of a closed descriptor", fd, SO_ERROR);
   set_int("set NOSIGPIPE on a closed descriptor", fd, SO_NOSIGPIPE, 1);

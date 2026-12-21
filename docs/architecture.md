@@ -599,6 +599,9 @@ the app's network access:
 - A control message that Linux has no counterpart for does not fail a UDP send, as on XNU: the
   datagram goes without it. `Network.framework` sets `SO_TRAFFIC_CLASS` this way on each
   packet of a video stream.
+- A socket's low-water marks (`SO_SNDLOWAT`, `SO_RCVLOWAT`) are kept as XNU keeps them, at
+  most the buffer's size. Linux refuses to set the send mark, which `Network.framework` sets to
+  a datagram's size when the datagram would block, before it waits to send it again.
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
