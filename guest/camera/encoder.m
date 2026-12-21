@@ -233,10 +233,18 @@ static OSStatus receiveSample(struct Encoder *e, CMTime pts, CMTime duration,
   return 0;
 }
 
+// A receiver that lost part of a frame asks for a refresh, about four times a second until it
+// has one, and avconferenced hands each request to the encoder with the next frame as this
+// option: the first macroblock of each slice the receiver did get (none: nothing to build on).
+// An encoder that can could refresh the lost slices alone; this one sends a sync frame. Without
+// one the receiver kept the broken picture until, 15 seconds on, it asked for a key frame.
+static NSString *const kFirstMacroblocksReceived = @"EncoderFirstMbInRecvSlices";
+
 static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime pts, CMTime duration,
                   CFDictionaryRef options, VTEncodeInfoFlags *flags) {
   struct Encoder *e = CMBaseObjectGetDerivedStorage(object);
-  bool sync = [((NSDictionary *)options)[(id)kVTEncodeFrameOptionKey_ForceKeyFrame] boolValue];
+  NSDictionary *o = (NSDictionary *)options;
+  bool sync = [o[(id)kVTEncodeFrameOptionKey_ForceKeyFrame] boolValue] || o[kFirstMacroblocksReceived];
   // Don't stall upstream processing on a codec round trip. Bound the number
   // of outstanding replies and preserve submission order through flush.
   dispatch_semaphore_wait(e->slots, DISPATCH_TIME_FOREVER);

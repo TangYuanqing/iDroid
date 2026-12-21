@@ -35,15 +35,21 @@ for: `avconferenced` asks when the receiver reports a loss.
 ## What the receiver expects
 
 - `avconferenced` sends nothing before a sample whose `DependsOnOthers` attachment is false.
+- A receiver that lost part of a frame asks for a refresh, about four times a second until it
+  has one. `avconferenced` hands each request to the encoder with the next frame, as the frame
+  option `EncoderFirstMbInRecvSlices` (the first macroblock of each slice the receiver did get),
+  and the plug-in answers it with a key frame. Unanswered, the receiver kept the broken picture
+  for 15 seconds, then asked for a key frame itself.
 - If the two ends negotiated features (the session's `NegotiationDetails`), the receiver takes
   the last byte of each frame's last slice for flags that say which optional fields stand
   before it, and removes them. The plug-in adds a zero byte: no fields. Without it the receiver
   cuts the slice itself short and shows black.
 
-Both were found by trying, with the decoder of a Mac as the receiver has it.
+All three were found by trying, with a Mac as the receiver.
 
 ## Testing
 
 With the app in front, `python3 spikes/camera/test-encoder.py --package dev.idroid.panel` runs
 the app's side by itself: key frames, colors and bit rates. `tests/abi/necpclaim.c` and
-`tests/abi/sendcontrol.c` hold what the stream's socket needs of the kernel.
+`tests/abi/sendcontrol.c` and `tests/abi/sockopt.c` (its low-water marks) hold what the
+stream's socket needs of the kernel.
