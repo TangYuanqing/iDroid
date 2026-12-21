@@ -16,23 +16,5 @@ claim, an unknown id: r=-1 errno=2 readable=0
 remove: r=0
 remove, again: r=-1 errno=2 readable=0
 claim, delegated in 4 bytes: r=-1 errno=2 readable=0
-add, delegated to itself: r=0 errno=0
-updated result, before the claim: r=a size errno=0 readable=0
-claim: r=0 errno=0 readable=0
-claim, again: r=0 errno=0 readable=0
-result, where it was made: r=-1 errno=2 readable=0
-updated result, wildcard, where it was made: r=-1 errno=2 readable=0
-parameters, where it was made: r=-1 errno=2 readable=0
-remove, where it was made: r=-1 errno=2 readable=0
-parameters, claimed: whole=1 the creator's=1
-updated result, claimed: r=-1 errno=2 readable=0
-readable with an unread client: 1
-claim, unread: r=0 errno=0 readable=1
-readable, where it was made: 0
-updated result, claimed unread: r=a size errno=0 readable=0
-result, its creator's descriptor closed: r=a size errno=0 readable=0
-claim, its creator's descriptor closed: r=-1 errno=2 readable=0
-remove, claimed: r=0
-claim, removed: r=-1 errno=2 readable=0
 add, delegated to another process: r=-1 errno=1
 end: reached

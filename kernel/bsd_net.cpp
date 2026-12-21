@@ -3666,22 +3666,29 @@ void necp_withdraw(const uint8_t* id) {
   if (auto* o = offers.find(id); o && o->creator == proc::self_pid()) o->creator = 0;
 }
 
-// A claimed client has left its creator's descriptor. The claimer cannot take it out of
-// there, so the creator does before it looks at its clients again. `state` is locked.
-void necp_withdraw_claimed(NecpState& state) {
+// A claimed client has left its creator's descriptor, and its unread result with it. The
+// claimer cannot take it out of there, so the creator does before it looks at its clients
+// again, and when its timer samples the route (every three seconds); XNU's claimer does at
+// once. `state` is locked; `fd` is one of its descriptors.
+void necp_withdraw_claimed(NecpState& state, int fd) {
   if (!state.noffered) return;
   auto& offers = NecpOffers::get();
-  shm::Hold hold(offers.lock);
-  for (size_t i = 0; i < state.nclients;) {
-    const auto& c = state.client[i];
-    auto* o = c.offered ? offers.find(c.id) : nullptr;
-    if (!o || !o->claimed) {
-      ++i;
-      continue;
+  bool withdrawn = false;
+  {
+    shm::Hold hold(offers.lock);
+    for (size_t i = 0; i < state.nclients;) {
+      const auto& c = state.client[i];
+      auto* o = c.offered ? offers.find(c.id) : nullptr;
+      if (!o || !o->claimed) {
+        ++i;
+        continue;
+      }
+      o->creator = 0;
+      state.remove(o->id);
+      withdrawn = true;
     }
-    o->creator = 0;
-    state.remove(o->id);
   }
+  if (withdrawn) state.sync(fd);
 }
 
 struct NecpDescriptor {
@@ -3884,7 +3891,7 @@ void refresh_route() {
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    necp_withdraw_claimed(state);
+    necp_withdraw_claimed(state, desc.fds.front().number);
     bool different = state.route != route || state.dns_hash != dns_hash;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -3987,6 +3994,14 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
       if (!memcmp(f.client, id, 16)) flows.push_back(f);
     from.remove(client.id);
     from.sync(desc.fds.front().number);
+    // On a descriptor the creator shares with this process (across fork), so also offered:
+    // the claim uses the offer up, as one through the offers would.
+    if (client.offered) {
+      auto& offers = NecpOffers::get();
+      shm::Hold held(offers.lock);
+      if (auto* o = offers.find(id)) o->creator = 0;
+      client.offered = false;
+    }
     found = true;
     break;
   }
@@ -4066,7 +4081,7 @@ Sys necp_action(const uint64_t* a) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
-  necp_withdraw_claimed(state);
+  necp_withdraw_claimed(state, fd);
   auto clients = state.clients();
   auto flows = state.flows();
   Sys result = Sys::ok();

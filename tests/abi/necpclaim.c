@@ -3,11 +3,13 @@
 // An NECP client handed on: how Network.framework passes a connection to another process
 // (nw_connection_create_with_client_id). The creator's parameters name the process that may
 // claim the client; that process claims it by its id and reads the parameters back. Naming
-// another process takes a privilege a test on a Mac does not have, so what is recorded here
-// is a client a process hands to itself, from one descriptor to another, and the refusal;
-// tests/guest/necpclaim.c has the two processes. The action numbers and the parameters' TLV
-// layout (a one-byte type, a 32-bit length) are XNU's bsd/net/necp.h; the unique process id
-// is proc_info's (bsd/sys/proc_info_private.h).
+// another process takes a privilege a test on a Mac does not have, and whether a process may
+// name itself without it depends on the macOS (27.3 lets it, 27.0 does not), so what is
+// recorded here is the client's parameters and the claims that fail, whoever may delegate;
+// tests/guest/necpclaim.c has a claim that succeeds, between two processes, with what macOS
+// 27.3 answered. The action numbers and the parameters' TLV layout (a one-byte type, a 32-bit
+// length) are XNU's bsd/net/necp.h; the unique process id is proc_info's
+// (bsd/sys/proc_info_private.h).
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
@@ -71,7 +73,7 @@ static void try(const char* key, int fd, int what, const uint8_t* id, size_t id_
 }
 
 int main(void) {
-  uint8_t buf[4096], want[32], id[16], mine[16];
+  uint8_t buf[4096], want[32], id[16];
   static const uint8_t none[16], unknown[16] = {1};
   int fd = syscall(sys_necp_open, 0), second = syscall(sys_necp_open, 0);
   REC("descriptors", "%d", fd >= 0 && second >= 0);
@@ -113,37 +115,6 @@ int main(void) {
   make(fd, self, 4, id);
   try("claim, delegated in 4 bytes", second, claim, id, 16, NULL, 0);
   action(fd, remove_, id, 16, NULL, 0);
-
-  // A claimed client has left the descriptor it was made on. Where it went its result is as
-  // unread, or as read, as it was.
-  r = make(fd, self, 8, mine);
-  REC("add, delegated to itself", "r=%d errno=%d", r, r ? errno : 0);
-  try("updated result, before the claim", fd, copy_updated, mine, 16, buf, sizeof buf);
-  try("claim", second, claim, mine, 16, NULL, 0);
-  try("claim, again", second, claim, mine, 16, NULL, 0);
-  try("result, where it was made", fd, copy_result, mine, 16, buf, sizeof buf);
-  try("updated result, wildcard, where it was made", fd, copy_updated, none, 16, buf, sizeof buf);
-  try("parameters, where it was made", fd, copy_parameters, mine, 16, buf, sizeof buf);
-  try("remove, where it was made", fd, remove_, mine, 16, NULL, 0);
-  n = parameters(want, self, 8);
-  memset(buf, 0, sizeof buf);
-  r = action(second, copy_parameters, mine, 16, buf, sizeof buf);
-  REC("parameters, claimed", "whole=%d the creator's=%d", r == (int)n, !memcmp(buf, want, n));
-  try("updated result, claimed", second, copy_updated, none, 16, buf, sizeof buf);
-  make(fd, self, 8, id);
-  REC("readable with an unread client", "%d", readable(fd));
-  try("claim, unread", second, claim, id, 16, NULL, 0);
-  REC("readable, where it was made", "%d", readable(fd));
-  try("updated result, claimed unread", second, copy_updated, none, 16, buf, sizeof buf);
-  action(second, remove_, id, 16, NULL, 0);
-
-  // The client outlives its creator's descriptor; one that was not claimed does not.
-  make(fd, self, 8, id);
-  close(fd);
-  try("result, its creator's descriptor closed", second, copy_result, mine, 16, buf, sizeof buf);
-  try("claim, its creator's descriptor closed", second, claim, id, 16, NULL, 0);
-  REC("remove, claimed", "r=%d", action(second, remove_, mine, 16, NULL, 0));
-  try("claim, removed", second, claim, mine, 16, NULL, 0);
 
   // Another process is named only with a privilege: root has it.
   if (geteuid() == 0 && seteuid(501)) return 1;

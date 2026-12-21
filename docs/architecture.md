@@ -595,7 +595,9 @@ the app's network access:
   flow tables with the parent, along with the descriptor's readiness.
 - The process that adds an NECP client may hand it to another by its id, as `airplayd` hands
   the screen's stream to `avconferenced`: the parameters are kept in a table shared by all
-  processes (`necp-offers`) until one claims the client or its creator removes it.
+  processes (`necp-offers`) until one claims the client or its creator removes it. The
+  creator's descriptor loses the claimed client, and the readiness of its unread result, at
+  its next call on that descriptor or within three seconds; on XNU it does at once.
 - A control message that Linux has no counterpart for does not fail a UDP send, as on XNU: the
   datagram goes without it. `Network.framework` sets `SO_TRAFFIC_CLASS` this way on each
   packet of a video stream.
