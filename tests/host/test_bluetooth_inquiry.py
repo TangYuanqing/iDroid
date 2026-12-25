@@ -80,9 +80,12 @@ STUBS = {
     """,
     "android.bluetooth.BluetoothClass": """
         public static class Device { public static class Major { public static final int AUDIO_VIDEO=1024; } }
-        public int getMajorDeviceClass() { return Device.Major.AUDIO_VIDEO; }
-        public int getDeviceClass() { return Device.Major.AUDIO_VIDEO; }
-        public boolean hasService(int bit) { return false; }
+        private final int cod;
+        public BluetoothClass() { this(0x240418); }
+        public BluetoothClass(int value) { cod = value; }
+        public int getMajorDeviceClass() { return cod & 0x1f00; }
+        public int getDeviceClass() { return cod & 0x1ffc; }
+        public boolean hasService(int bit) { return (cod & bit) != 0; }
     """,
     "android.net.MacAddress": """
         public static MacAddress fromString(String value) { return new MacAddress(); }
@@ -168,6 +171,7 @@ public class InquiryReplay {
         check(Os.packets.size() == (expectedRssi == null ? 0 : 1));
         if (expectedRssi != null) {
             byte[] packet = Os.packets.get(0);
+            check(packet[6] == 0x18 && packet[7] == 0x04 && packet[8] == 0x24);
             check(packet[9] == expectedRssi);
             check("Headset".equals(new String(packet, 10, packet.length - 10, java.nio.charset.StandardCharsets.UTF_8)));
         }
@@ -193,6 +197,8 @@ public class InquiryReplay {
         Intent measured = new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, device)
                 .putExtra(EXTRA_CLASS, new BluetoothClass()).putExtra(EXTRA_RSSI, (short)-74);
         results(device, -74, measured, named); // no class in the name update or the getter
+        update.cls = new BluetoothClass(0);
+        results(device, -74, measured, named); // an empty getter must not replace the broadcast class
         results(device, -74, measured, found); // missing RSSI must not erase a measurement
         results(device, -57, found.putExtra(EXTRA_RSSI, (short)-57));
         results(device, null, found.putExtra(EXTRA_RSSI, (short)127), named);
