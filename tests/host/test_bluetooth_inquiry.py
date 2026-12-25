@@ -199,6 +199,12 @@ public class InquiryReplay {
         results(device, -74, measured, named); // no class in the name update or the getter
         update.cls = new BluetoothClass(0);
         results(device, -74, measured, named); // an empty getter must not replace the broadcast class
+        Intent unresolved = new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, device)
+                .putExtra(EXTRA_CLASS, new BluetoothClass(0)).putExtra(EXTRA_RSSI, (short)-66);
+        update.cls = new BluetoothClass();
+        results(device, -66, unresolved, named); // a later getter can resolve an initially empty class
+        update.cls = null;
+        results(device, -66, measured, unresolved, named); // a zero broadcast must not erase a known class
         results(device, -74, measured, found); // missing RSSI must not erase a measurement
         results(device, -57, found.putExtra(EXTRA_RSSI, (short)-57));
         results(device, null, found.putExtra(EXTRA_RSSI, (short)127), named);

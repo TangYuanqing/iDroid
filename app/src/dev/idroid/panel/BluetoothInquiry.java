@@ -30,8 +30,15 @@ import java.util.Map;
 final class BluetoothInquiry extends BroadcastReceiver {
     // ACTION_FOUND carries the class, but Android may resolve the name later.
     private static final class Sighting {
-        BluetoothClass cls;
+        int cod = -1;  // absent, distinct from an all-zero 24-bit Class of Device
         int rssi;  // zero, as for an active output, until Android supplies a measurement
+
+        void updateClass(BluetoothClass cls) {
+            if (cls == null) return;
+            int value = deviceClass(cls);
+            // A zero class can be resolved later. Never lose a known class to it.
+            if (cod < 0 || value != 0) cod = value;
+        }
     }
 
     private final FileDescriptor fd;
@@ -197,15 +204,14 @@ final class BluetoothInquiry extends BroadcastReceiver {
                 if (measured) seen.rssi = signal;
             }
             if (seen == null) return;
-            BluetoothClass cls = intent.getParcelableExtra(BluetoothDevice.EXTRA_CLASS);
-            if (cls != null) seen.cls = cls;
-            else if (seen.cls == null) seen.cls = device.getBluetoothClass();
-            if (seen.cls == null) return;
+            seen.updateClass(intent.getParcelableExtra(BluetoothDevice.EXTRA_CLASS));
+            if (seen.cod <= 0) seen.updateClass(device.getBluetoothClass());
+            if (seen.cod < 0) return;
             String name = intent.getStringExtra(BluetoothDevice.EXTRA_NAME);
             if (name == null) name = device.getName();
             if (name == null) return;
             byte[] packet = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
-                    deviceClass(seen.cls), seen.rssi, name);
+                    seen.cod, seen.rssi, name);
             if (packet != null && !stopped && Os.write(fd, packet, 0, packet.length) == packet.length) {
                 found.put(device, null);
                 ++forwarded;

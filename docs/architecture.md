@@ -482,8 +482,9 @@ the public-address encoding.
 
 An `I` requests Classic discovery. Reports carry the address, Class of Device,
 signed RSSI and UTF-8 name. The panel reports each named device seen in this
-search once. It keeps the class while waiting for a late name. If Android
-omits the optional `EXTRA_RSSI`, the panel uses zero as a placeholder unless
+search once. While waiting for a late name, it keeps a known class and
+rechecks an empty class on updates. If Android omits the optional
+`EXTRA_RSSI`, the panel uses zero as a placeholder unless
 it has a measurement from the same search. On API 36.1 and later it checks
 the discovery transport. Older releases only report the device type, so dual-mode
 devices can be ambiguous. The controller constructs the HCI events locally, including
