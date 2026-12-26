@@ -92,3 +92,4 @@ Runtime-disable-tile-image-reads-on-Mali-r49p1.patch
 Runtime-bound-resumed-fetches-and-discard-final-scra.patch
 Runtime-separate-neighbouring-fetches-within-one-sci.patch
 Runtime-select-input-attachments-at-the-fetch-restar.patch
+Runtime-reuse-a-bounded-set-of-fetch-secondaries.patch
